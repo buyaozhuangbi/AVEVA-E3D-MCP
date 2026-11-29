@@ -347,6 +347,33 @@ def test_failed_or_uncertain_submission_never_replays_or_rolls_back(failure):
         assert result["readback"]["links"][0]["nozzle_cref"]["status"] == "resolved"
 
 
+@pytest.mark.parametrize("field,value", [("number", 2), ("extract_number", 1)])
+def test_database_identity_drift_after_connect_cannot_report_verified_success(field, value):
+    model = Model()
+    connector = NativeNozzleConnector(model.bridge)
+
+    def change_access(reply):
+        if model.connected:
+            for row in reply["result"]["rows"]:
+                row["database"][field].update(value=value)
+
+    def change_databases(rows):
+        if model.connected:
+            rows[0].update({field: value})
+
+    model.mutate_access = change_access
+    model.mutate_databases = change_databases
+    with model.patches():
+        preview = connector(REQUEST)["result"]
+        result = connector(execution_args(preview))["result"]
+    assert result["execution_attempted"] is True
+    assert result["status"] == "failed_after_submission"
+    assert result["success"] is result["readback_verified"] is False
+    assert result["readback"]["links"][0]["database_identity"][field] == value
+    assert result["errors"][0]["message"] == "Connection readback sources or geometry changed"
+    assert model.calls.count("execute") == 1
+
+
 def test_verify_uses_only_current_sdk_reads_without_commands_or_write_access_requirement():
     model = Model(); model.connected = True
     model.bridge.settings = replace(model.settings, allow_commands=False)
@@ -382,6 +409,34 @@ def test_plan_mismatch_keeps_current_readback_for_recovery_without_executing():
     assert result["status"] == "verification_failed"
     assert result["readback"]["links"][0]["nozzle_cref"]["refno"] == "=1/1"
     assert "execute" not in model.calls
+
+
+@pytest.mark.parametrize("change", ["matched_connection_code", "database_number", "extract_number"])
+def test_plan_revision_binds_matched_code_and_full_database_identity(change):
+    model = Model()
+    connector = NativeNozzleConnector(model.bridge)
+    with model.patches():
+        preview = connector(REQUEST)["result"]
+        model.connected = True
+        if change == "matched_connection_code":
+            model.mutate_snapshot = lambda reply: reply["result"]["branches"][0]["data"]["endpoint_state"]["endpoints"]["head"]["connection_type"].update(value="NDT")
+            model.mutate_point = lambda reply: reply["result"]["points"][0]["connection_type"].update(value="NDT")
+        else:
+            field = "number" if change == "database_number" else "extract_number"
+            value = 2 if field == "number" else 1
+            model.mutate_access = lambda reply: [row["database"][field].update(value=value)
+                                                 for row in reply["result"]["rows"]]
+            model.mutate_databases = lambda rows: rows[0].update({field: value})
+        args = {**REQUEST, "expected_session_id": "session",
+                "expected_plan_revision": preview["verification_request"]["arguments"]["expected_plan_revision"]}
+        result = connector.verify(args)["result"]
+    assert result["status"] == "verification_failed"
+    assert result["readback_verified"] is False
+    assert result["errors"][0]["message"] == "Connection plan fingerprint differs"
+    if change == "matched_connection_code":
+        assert result["readback"]["links"][0]["branch_connection_type"] == "NDT"
+    else:
+        assert result["readback"]["links"][0]["database_identity"][field] == value
 
 
 @pytest.mark.parametrize("operation", ["execute", "verify"])

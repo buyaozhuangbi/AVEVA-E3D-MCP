@@ -37,7 +37,7 @@ REF 必须是规范数字引用，不接受名称、通配符或 PML。位置容
 
 批次顺序执行，不能原子回滚。后续项失败时，前序连接可能已经生效；返回提交状态、原生回执和残留未知信息，不自动断开或重放。提交超时或断连时保留 `outcome_uncertain` 和原 UUID/session，先使用 `e3d_pml_script_status` 查询原执行，不用新 UUID 自动重试。进程内请求表和会话内原生日志防止重复提交，但不提供跨 E3D 会话永久幂等。
 
-`e3d_piping_nozzle_connection_verify` 使用相同的 `links`、容差和必填 `expected_session_id`，独立只读检查当前双向连接；可附加原预览的 `expected_plan_revision` 绑定计划。它不重放 CONNECT，也不证明连接由某次历史请求创建。只读核验不需要命令权限。
+`e3d_piping_nozzle_connection_verify` 使用相同的 `links`、容差和必填 `expected_session_id`，独立只读检查当前双向连接；可附加原预览的 `expected_plan_revision` 绑定计划中的端点几何、匹配的 BRAN/NOZZ 连接代码、PSPEC 和完整数据库身份（名称、数据库号、extract 号、类型）。上述任一绑定字段变化都会使计划绑定失败。它不重放 CONNECT，也不证明连接由某次历史请求创建。只读核验不需要命令权限。
 
 在[建模工作流](modeling-team-workflows.md)中可使用 `operation=piping_nozzle_connect`。已有元素传显式数字 REF；依赖前序路线创建的 BRAN，可在链接条目中用 `branch_task_id` 替代 `branch_refno`。协调器从已核实的输出中选择 BRAN，再独立刷新连接预览和修订号。连接完成使用本工具的专用核验，不复用要求 HREF/TREF 为空的路线创建核验。
 

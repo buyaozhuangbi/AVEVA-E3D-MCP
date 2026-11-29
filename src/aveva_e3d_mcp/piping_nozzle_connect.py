@@ -304,6 +304,7 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
         links.append({**link, "position_world_mm": position, "direction_world": direction, "bore_mm": bore,
                       "connection_type": code["value"], "nozzle_cref": cref,
                       "database_name": database_name,
+                      "database_identity": deepcopy(access[branch]["database"]),
                       "branch_connection_type": target["connection_type"],
                       "specification": state["specification"]})
     evidence.pop("current_link", None)
@@ -317,10 +318,14 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
 
 def _plan_revision(request: dict[str, Any], state: dict[str, Any]) -> str:
     # Independent of changing reference assignment/access/CE after CONNECT.
-    return _hash({"format": 1, "request": request,
+    # The BRAN connection code can be initialized from NOZZ.PPCO by CONNECT;
+    # _observe requires the resulting BRAN/NOZZ codes to match, so hash that
+    # stable matched value once rather than the pre-CONNECT BRAN value.
+    return _hash({"format": 2, "request": request,
         "context": {key: state["context"][key] for key in ("version", "session_id", "bridge_build", "project", "mdb")},
         "links": [{key: row[key] for key in ("branch_refno", "branch_end", "nozzle_refno", "position_world_mm",
-                   "direction_world", "bore_mm", "connection_type", "specification", "database_name")} for row in state["links"]]})
+                   "direction_world", "bore_mm", "connection_type", "specification", "database_name",
+                   "database_identity")} for row in state["links"]]})
 
 
 def _guard_error(condition: str, message: str) -> list[str]:
@@ -564,7 +569,7 @@ def register_piping_nozzle_connect(server: Any, bridge: BridgeClient) -> None:
         "Read-only current comparison of explicit BRAN-to-NOZZ P1 links using SDK observations only. Checks reciprocal "
         "HREF/TREF and CREF/CEND, matching WORLD position/direction, bore, connection code and resolved PSPEC in the "
         "same actual Design database/extract. Requires expected_session_id before target reads; optional original "
-        "expected_plan_revision binds current geometry/sources to that plan. Works without command permission and "
+        "expected_plan_revision binds current geometry, matched BRAN/NOZZ connection code and full database identity to that plan. Works without command permission and "
         "never resubmits CONNECT. A match does not prove execution authorship, historical state, full route geometry "
         "or engineering compatibility. Requires updated E3D21 Addin.",
         {"type": "object", "properties": verify_properties,
