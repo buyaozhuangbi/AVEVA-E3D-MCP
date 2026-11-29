@@ -55,9 +55,33 @@
 
 `optimization_complete` 表示所有路线都找到了几何候选；`complete` 和 `success` 只表示本次原生端点读取完整且上下文一致。若原生读取完整但找不到几何候选，路线状态会指出原因，不能据此推断数据库读取失败。
 
+## 路线之间的圆弧与包络间距
+
+可独立追加 `route_pair_clearance`，不要求提供障碍物：
+
+```json
+{
+  "route_pair_clearance": {
+    "clearance_mm": 25,
+    "pipe_outer_radius_mm": 50,
+    "arc_chord_error_mm": 0.1
+  }
+}
+```
+
+三项均须显式提供；净距和外半径范围各为 0–1e6 mm，圆弧目标弦偏差范围为 0.001–1000 mm。这里的外半径统一应用于本批每条路线，独立于障碍检查的顶层同名参数；不从标称口径推断，也不核对管材目录。两条路线的中心线间距阈值是两个外半径之和再加净距，触碰阈值也会报告。
+
+检查采用中心线实际圆角后的直段与圆弧。每条圆弧按弦高误差界转成包络弦段，圆弧细分最多 64 段；达到上限时仍保留实际更大的误差界，`route_envelopes` 会回显 `capped_arc_count`、`requested_arc_chord_error_mm` 和 `max_actual_chord_error_mm`。候选包络只构建一次，包围盒树先排除远离的段对，同次组合搜索缓存候选对结果。它检查曲线的保守外包络，不是无误差说明的点采样。
+
+开启后，组合搜索先减少“潜在接触的路线对数”，再按原输入折线接触数、长度和弯头数量排序。一个路线对无论命中多少弦段都只计一次，避免细分密度改变目标权重。候选集、beam 和搜索上限保持不变；找不到无提示组合时仍返回候选和提示，不自动放宽净距或生成全空间新路线。
+
+`optimization.route_pair_clearance` 独立返回所选路线对的检查结果。`status=potential_contacts_found`、`potential_contact_pair_count>0` 表示存在保守潜在接触，可能包含误差包络造成的保守提示；每条 `alerts` 提供涉及的路线、元素/弦段和该段对包络间距下界。`lower_bound_mm` 不是测得的整条路线最小净距，也不能证明实际碰撞。所有路线均选中且至少有一对时，`clearance_satisfied_for_supplied_envelopes` 才给出布尔结论；单条路线、读取失败或部分选路时不据此认定整批间距满足。
+
+MCP 入口把该结论回显为 `route_pair_clearance_satisfied`。存在提示且原生读取与选路完整时，入口状态为 `route_candidates_need_clearance_review`；`optimization_complete=true` 仍仅表示选路完成。没有提示只说明本次明确给定的解析包络通过该有界检查，不代表真实模型、支吊架、规格或工程规则已验收。
+
 ## 结果范围
 
-批内组合会优先减少所选输入折线之间的相交或接触，再比较路线长度、弯头数和折线长度。`batch_interactions` 只检查所选 WORLD 输入折线，不计算圆弧、管道外径、支吊架、周边模型或净距；接触提示不是碰撞判定。
+默认批内组合会优先减少所选输入折线之间的相交或接触，再比较路线长度、弯头数和折线长度。`batch_interactions` 始终只检查所选 WORLD 输入折线；可选圆弧与管道包络结果位于单独的 `route_pair_clearance` 报告，不能混用二者的结论。工具不读取支吊架、周边模型或实际管外径；接触提示不是碰撞判定。
 
 批量几何草案会给出两端原生 `PCREF` 指派状态：`unset`、`resolved`、`assigned_unresolved` 或 `unknown`。只有端点存在性已核实、PCREF 无读取错误、原始四整数与引用和解码状态一致时才给出已知状态；缺字段、矛盾或该字段/存在性错误均保留 `unknown`。这是链接引用的预检证据，不是端点可连接或工程适用性的结论；`PCREF=unset` 也不能替代 PPCO、口径、规格和数据库连接规则核验。
 
@@ -72,3 +96,5 @@
 已创建且头尾几何匹配的 BRAN 可使用独立的[设备喷嘴连接工具](piping-nozzle-connect.md)预览并提交显式连接。`native_route_create_geometry.nozzle_connect_handoff` 对两个 NOZZ P1、头行进方向 `1` / 尾行进方向 `-1` 且兼容原生落模的选中路线提供 `link_templates`；创建后必须在每项补入明确的新 BRAN 数字 REF，再做独立连接预览。其他 P-point 或方向不会生成链接模板。交接信息不证明端点可连接，也不授权写入。新建路线的未连接状态核验与连接后的核验分别使用相应工具。
 
 也可以把落模和连接作为[建模工作流](modeling-team-workflows.md)中的相邻任务：先提交 `piping_route`，再提交 `piping_nozzle_connect`，通过每项 `links[].branch_task_id` 绑定前序路线。工作流从创建回执中精确选择唯一 BRAN，拿到真实引用后重新预览连接；不会把 PIPE 的引用当作 BRAN。批量规划只给出该交接方式，不自动提交工作流，也不在写入时重新核实障碍盒是否仍符合模型。
+
+提供障碍或路线对约束时，草案旁的 `planning_constraints_summary` 保留本次约束报告、所选障碍检查和明确的 `model_write_constraints_bound=false` / `native_spatial_revalidation_supported=false`。摘要不是 native create/connect 参数，不要塞进 `centerline` 或把它当作写入净距保护；模型或端点变化后应重新观察与规划。

@@ -269,3 +269,107 @@ def test_published_workflow_schema_accepts_the_connection_operation_and_task_lin
     schema = server._tools["e3d_modeling_team_plan"][0]["inputSchema"]
     assert _schema_matches(bundle(connect_task()), schema)
     assert _schema_matches(bundle(route_task(), create_task("nozzle", 20), connect_task(dependencies=True)), schema)
+
+
+def conflicting_connection_workflow(role, binding):
+    first, second = connect_task(), connect_task()
+    first.update(task_id="connect_a", agent_id="connections-a", sequence=30)
+    second.update(task_id="connect_b", agent_id="connections-b", sequence=40)
+    second_link = second["arguments"]["links"][0]
+    if role == "branch":
+        second_link["nozzle_refno"] = "=1/20"
+        resource = {"kind": "branch_end", "branch_end": "head"}
+    else:
+        second_link.update(branch_refno="=1/2", branch_end="tail")
+        resource = {"kind": "nozzle"}
+    if binding == "task":
+        field, ref_field = role + "_task_id", role + "_refno"
+        target = "Route" if role == "branch" else "Nozzle"
+        for task, value in ((first, target.upper()), (second, target.lower())):
+            link = task["arguments"]["links"][0]
+            link.pop(ref_field)
+            link[field] = value
+        resource[field] = target.casefold()
+    else:
+        resource[role + "_refno"] = "=1/1" if role == "branch" else "=1/10"
+    return bundle(route_task(task_id="Route", sequence=10), create_task("Nozzle", 20), first, second), {
+        "code": "connection_endpoint_conflict", "task_ids": ["connect_a", "connect_b"], "resource": resource}
+
+
+@pytest.mark.parametrize("role,binding", [("branch", "ref"), ("nozzle", "ref"), ("branch", "task"), ("nozzle", "task")])
+def test_whole_workflow_connection_conflicts_block_before_any_native_preview_or_earlier_create(role, binding):
+    workflow, expected = conflicting_connection_workflow(role, binding)
+    model = Model()
+    instance, _ = setup(model)
+    with model_patches(model), patch.object(instance, "_preview") as preview:
+        plan = instance.plan(workflow)["result"]
+        assert plan["status"] == "blocked" and plan["success"] is False
+        assert plan["conflicts"] == [expected]
+        assert all(row["status"] == "conflict" for row in plan["ordered_tasks"])
+        with patch("aveva_e3d_mcp.modeling_team._workflow_context") as context:
+            result = instance.execute(execution(plan, workflow))["result"]
+        context.assert_not_called()
+    preview.assert_not_called()
+    assert result["status"] == "preflight_rejected" and result["execution_attempted"] is False
+    assert result["conflicts"] == [expected] and result["task_receipts"] == []
+    assert model.calls == []
+
+
+@pytest.mark.parametrize("role,binding", [("branch", "ref"), ("nozzle", "ref"), ("branch", "task"), ("nozzle", "task")])
+def test_cross_agent_seal_reports_connection_conflicts_before_any_native_preview_or_write(role, binding):
+    workflow, expected = conflicting_connection_workflow(role, binding)
+    model = Model()
+    instance, _ = setup(model)
+    for index, row in enumerate(reversed(workflow["tasks"])):
+        instance.submit({"workflow_id": WORKFLOW_ID, "agent_id": row["agent_id"],
+            "submission_id": f"00000000-0000-4000-8000-{index + 1:012d}", "tasks": [row]})
+    with model_patches(model), patch.object(instance, "_preview") as preview:
+        plan = instance.plan({"workflow_id": WORKFLOW_ID,
+            "seal": {"agent_ids": [row["agent_id"] for row in workflow["tasks"]]}})["result"]
+        assert plan["proposal_state"] == "frozen" and plan["success"] is False
+        assert plan["conflicts"] == [expected]
+        with pytest.raises(ValueError, match="plan is blocked"):
+            instance.execute({"workflow_id": WORKFLOW_ID, "expected_proposal_revision": plan["proposal_revision"],
+                "expected_session_id": plan["expected_session_id"], "expected_bridge_build": plan["expected_bridge_build"],
+                "expected_workflow_revision": plan["workflow_revision"]})
+    preview.assert_not_called()
+    assert model.calls == []
+
+
+def test_two_distinct_connection_tasks_can_select_opposite_ends_of_same_branch():
+    workflow, _ = conflicting_connection_workflow("branch", "task")
+    workflow["tasks"][-1]["arguments"]["links"][0]["branch_end"] = "tail"
+    _, tasks, conflicts = _normalize(workflow)
+    assert conflicts == []
+    assert tasks[-1]["arguments"]["links"][0]["branch_task_id"] == "route"
+
+
+@pytest.mark.parametrize("role", ["branch", "nozzle"])
+def test_numeric_ref_and_task_output_binding_are_not_assumed_to_alias_during_conflict_preflight(role):
+    workflow, _ = conflicting_connection_workflow(role, "task")
+    link = workflow["tasks"][-1]["arguments"]["links"][0]
+    link.pop(role + "_task_id")
+    link[role + "_refno"] = "=1/1" if role == "branch" else "=1/10"
+    _, _, conflicts = _normalize(workflow)
+    assert conflicts == []
+
+
+def test_repeated_pair_of_branch_end_and_nozzle_produces_both_actionable_resource_conflicts():
+    workflow, _ = conflicting_connection_workflow("branch", "ref")
+    workflow["tasks"][-1]["arguments"]["links"][0]["nozzle_refno"] = "=1/10"
+    _, _, conflicts = _normalize(workflow)
+    assert conflicts == [
+        {"code": "connection_endpoint_conflict", "task_ids": ["connect_a", "connect_b"],
+         "resource": {"kind": "branch_end", "branch_refno": "=1/1", "branch_end": "head"}},
+        {"code": "connection_endpoint_conflict", "task_ids": ["connect_a", "connect_b"],
+         "resource": {"kind": "nozzle", "nozzle_refno": "=1/10"}}]
+
+
+@pytest.mark.parametrize("role", ["branch", "nozzle"])
+def test_same_connection_task_duplicate_selection_is_still_invalid_instead_of_a_cross_task_conflict(role):
+    workflow, _ = conflicting_connection_workflow(role, "task")
+    first, second = workflow["tasks"][-2:]
+    first["arguments"]["links"].extend(second["arguments"]["links"])
+    workflow["tasks"].pop()
+    with pytest.raises(ValueError, match="only once"):
+        _normalize(workflow)

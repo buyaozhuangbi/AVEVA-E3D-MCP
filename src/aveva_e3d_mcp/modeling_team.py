@@ -258,6 +258,7 @@ def _normalize(args: Any, *, execution: bool = False) -> tuple[str, list[dict[st
             remaining.remove(row["task_id"].casefold())
     conflicts: list[dict[str, Any]] = []
     claims: dict[tuple[str, str], dict[str, Any]] = {}
+    connection_claims: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for row in ordered:
         arguments = row["arguments"]
         parent = "task:" + row["parent_task_id"].casefold() if row["parent_task_id"] else str(arguments.get("parent_refno", "")).casefold()
@@ -269,6 +270,24 @@ def _normalize(args: Any, *, execution: bool = False) -> tuple[str, list[dict[st
                                   "parent": parent, "name": name})
             else:
                 claims[claim] = row
+        if row["operation"] == "piping_nozzle_connect":
+            for link in arguments["links"]:
+                for role in ("branch", "nozzle"):
+                    field = role + ("_task_id" if role + "_task_id" in link else "_refno")
+                    value = link[field].casefold() if field.endswith("_task_id") else _numeric(link[field])
+                    end = link["branch_end"] if role == "branch" else ""
+                    # Task output bindings and existing numeric REFs are distinct
+                    # namespaces; a possible future alias is not established here.
+                    claim = (role, field, value, end)
+                    if claim in connection_claims:
+                        resource = {"kind": "branch_end" if role == "branch" else "nozzle", field: value}
+                        if role == "branch":
+                            resource["branch_end"] = end
+                        conflicts.append({"code": "connection_endpoint_conflict",
+                            "task_ids": [connection_claims[claim]["task_id"], row["task_id"]],
+                            "resource": resource})
+                    else:
+                        connection_claims[claim] = row
     return workflow_id, ordered, conflicts
 
 
@@ -807,7 +826,7 @@ class ModelingTeamCoordinator:
         native_fault_stopped = False
         try:
             with self._execution_lock:
-                _need(not conflicts, "Workflow contains sibling name conflicts; resolve them before execution")
+                _need(not conflicts, "Workflow contains name or connection endpoint conflicts; resolve them before execution")
                 _need(self.settings.allow_commands, "Multi-agent modeling execution requires E3D_MCP_ALLOW_COMMANDS=true")
                 identity = _workflow_context(self.bridge)
                 _need(identity.get("session_id") == args.get("expected_session_id")
@@ -1037,6 +1056,7 @@ class ModelingTeamCoordinator:
                 "task_count": len(tasks), "completed_count": sum(row.get("status") in _COMPLETED_TASK_STATUSES for row in receipts),
                 "failed_count": sum(row.get("status") in _FAILED_TASK_STATUSES for row in receipts),
                 "task_receipts": receipts,
+                "conflicts": deepcopy(conflicts),
                 "native_fault_stopped": native_fault_stopped,
                 "diagnostics": diagnostics,
                 "errors": [{"type": type(exc).__name__, "message": str(exc)[:2048]}],
@@ -1176,7 +1196,8 @@ def register_modeling_team(server: McpServer, bridge: BridgeClient, settings: Se
         "workflow. Supports e3d_piping_route_create, e3d_piping_nozzle_connect, e3d_create_element, e3d_copy_element and guarded e3d_set_transform tasks; arbitrary PML "
         "is excluded. Every transform preview supplies the native expected_revision token that the workflow uses for its immediate guarded write. "
         "Preview calls each available exact native dry_run, retains blocked native_preview receipts for diagnosis, "
-        "detects dependency cycles and sibling-name collisions, "
+        "detects dependency cycles, sibling-name collisions and connection tasks competing for the same BRAN end or NOZZ, "
+        "using numeric REFs or case-insensitive task-output bindings without assuming aliases between them. Conflicts block all native previews and writes, "
         "and emits a workflow_revision bound to session/build/project/MDB/CE and all task arguments. Use parent_task_id/source_task_id/target_task_id "
         "for a parent/source/transform target created earlier in the same workflow. Connection links instead use branch_task_id/nozzle_task_id for typed BRAN/NOZZ outputs; such previews are explicitly deferred. Assign each task a "
         "unique sequence to make completion order deterministic. This tool does not start or authenticate Agents; agent_id is a caller-supplied label. "

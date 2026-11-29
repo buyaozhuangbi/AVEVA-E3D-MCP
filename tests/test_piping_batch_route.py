@@ -18,6 +18,8 @@ from aveva_e3d_mcp.piping_batch_route import (
     _arc_box_contact,
 )
 from aveva_e3d_mcp.protocol import _schema_matches
+from aveva_e3d_mcp.piping_centerline import centerline_options, plan_centerline
+from aveva_e3d_mcp.piping_route_clearance import route_envelope_contact
 
 
 BASE = {
@@ -773,3 +775,90 @@ def test_outer_radius_expansion_is_bounded_even_when_clearance_alone_fits():
                clearance_mm=1, pipe_outer_radius_mm=2)
     with pytest.raises(ValueError, match="WORLD coordinate bound"):
         validate_batch_routes(raw, 2)
+
+
+PAIR_OPTIONS = {"clearance_mm": 25, "pipe_outer_radius_mm": 50, "arc_chord_error_mm": 0.1}
+
+
+def analytic_candidate(candidate_id, points, radius=50):
+    first_direction = [b - a for a, b in zip(points[0], points[1])]
+    last_direction = [b - a for a, b in zip(points[-2], points[-1])]
+    first_direction = [value / math.hypot(*first_direction) for value in first_direction]
+    last_direction = [value / math.hypot(*last_direction) for value in last_direction]
+    groups = [endpoint(points[0], first_direction, "=1/100"), endpoint(points[-1], last_direction, "=1/200")]
+    options = centerline_options({"start_endpoint_index": 0, "end_endpoint_index": 1,
+        "waypoints_world_mm": points[1:-1], "bend_radius_mm": radius, "minimum_straight_mm": 0,
+        "position_tolerance_mm": 0.01, "direction_tolerance_degrees": 0.1,
+        "start_direction_sense": 1, "end_direction_sense": 1}, 2)
+    line = plan_centerline(options, groups)
+    assert line["geometric_fit"] is True
+    return {"candidate_id": candidate_id, "centerline": line, "score": {
+        "centerline_length_mm": line["centerline_length_mm"], "bend_count": len(line["bend_candidates"]),
+        "polyline_length_mm": line["polyline_length_mm"]}}
+
+
+def test_global_beam_checks_fillet_contact_missed_by_input_polyline_and_selects_clear_alternative():
+    first = analytic_candidate("bent", [[-200, 0, 0], [0, 0, 0], [0, 200, 0]], 100)
+    bend = first["centerline"]["bend_candidates"][0]
+    midpoint = arc_point(bend, math.pi / 4)
+    second = analytic_candidate("through-arc", [[*midpoint[:2], -200], [*midpoint[:2], 200]])
+    clear = analytic_candidate("clear-detour", [[*midpoint[:2], -200], [midpoint[0], -300, -200],
+        [midpoint[0], -300, 200], [*midpoint[:2], 200]])
+    assert not _polyline_pair_alerts("A", first["centerline"]["vertices_world_mm"],
+                                     "B", second["centerline"]["vertices_world_mm"])
+    routes = [{"route_id": "A", "candidate_previews": [first]},
+              {"route_id": "B", "candidate_previews": [second, clear]}]
+    options = {**PAIR_OPTIONS, "pipe_outer_radius_mm": 0, "clearance_mm": 0}
+    without, _, _ = _choose_global_candidates(routes, 64)
+    assert without["B"] is second
+    selected, score, _ = _choose_global_candidates(routes, 64, route_pair_clearance=options)
+    assert selected["B"] is clear
+    assert score["selected_potential_route_envelope_contact_count"] == 0
+
+
+def test_optional_pair_clearance_keeps_close_parallel_routes_visible_as_potential_contacts():
+    groups = [endpoint([0, 0, 0], [1, 0, 0], "=1/10"), endpoint([1000, 0, 0], [1, 0, 0], "=1/11"),
+              endpoint([0, 75, 0], [1, 0, 0], "=1/12"), endpoint([1000, 75, 0], [1, 0, 0], "=1/13")]
+    raw = {**deepcopy(BASE), "route_pair_clearance": deepcopy(PAIR_OPTIONS)}
+    raw["routes"].append({"route_id": "R-102", "head_endpoint_index": 2, "tail_endpoint_index": 3})
+    before = deepcopy(raw)
+    result = optimize_batch_routes(raw, groups)
+    assert raw == before
+    assert result["status"] == "computed"
+    report = result["route_pair_clearance"]
+    assert report["status"] == "potential_contacts_found"
+    assert report["pair_count"] == report["potential_contact_pair_count"] == 1
+    assert report["clearance_satisfied_for_supplied_envelopes"] is False
+    assert report["actual_pipe_size_verified"] is report["model_write_constraints_bound"] is False
+    assert result["batch_interactions"]["contact_count"] == 0
+    assert result["optimization"]["objective"][0] == "fewest_potential_route_envelope_contacts"
+    assert result["optimization"]["combination_search"]["selected_score"]["selected_potential_route_envelope_contact_count"] == 1
+
+
+def test_pair_envelope_cache_uses_geometry_indices_not_duplicate_display_names():
+    routes = [{"route_id": "R1", "candidate_previews": [
+        analytic_candidate("same", [[0, y, 0], [1000, y, 0]]) for y in (0, 200, 400)]},
+        {"route_id": "R2", "candidate_previews": [
+        analytic_candidate("same", [[0, y, 0], [1000, y, 0]]) for y in (75, 275, 475)]},
+        {"route_id": "R3", "candidate_previews": [
+        analytic_candidate("same", [[0, y, 0], [1000, y, 0]]) for y in (150, 350, 550)]}]
+    with patch("aveva_e3d_mcp.piping_batch_route.route_envelope_contact", wraps=route_envelope_contact) as contacts:
+        selected, score, _ = _choose_global_candidates(routes, 64, route_pair_clearance=PAIR_OPTIONS)
+    assert contacts.call_count == 27
+    assert score["selected_potential_route_envelope_contact_count"] == 0
+    assert len(selected) == 3
+
+
+def test_pair_clearance_has_no_claim_when_only_one_or_partial_routes_are_selected():
+    raw = {**deepcopy(BASE), "route_pair_clearance": deepcopy(PAIR_OPTIONS)}
+    report = optimize_batch_routes(raw, good_endpoints())["route_pair_clearance"]
+    assert report["status"] == "no_route_pairs" and report["checked"] is False
+    assert report["clearance_satisfied_for_supplied_envelopes"] is None
+    raw["routes"].append({"route_id": "missing", "head_endpoint_index": 2, "tail_endpoint_index": 3})
+    groups = [*good_endpoints(), endpoint([0, 0, 500], [1, 0, 0], "=1/12"),
+              endpoint([1000, 0, 500], [1, 0, 0], "=1/13")]
+    groups[-1]["binding"]["matches_enclosing_context"] = False
+    report = optimize_batch_routes(raw, groups)["route_pair_clearance"]
+    assert report["status"] == "partial_route_selection"
+    assert report["complete"] is False and report["all_requested_routes_selected"] is False
+    assert report["clearance_satisfied_for_supplied_envelopes"] is None

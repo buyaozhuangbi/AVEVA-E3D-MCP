@@ -39,6 +39,8 @@ Agent 可并行做只读勘察、目录/规格核对、中心线计算、设备�
 
 REF 和任务 ID 必须换成当前提案的真实值。`branch_task_id` 会自动形成依赖，协调器仅从前序已核实的 `created` 中选择唯一 `type=BRAN` 的数字引用；缺失、重复或只有 PIPE 输出时停止，不猜测。`nozzle_task_id` 同样要求唯一 NOZZ 输出。任务依赖只能绑定元素身份，不会自动移动设备、修正路线或补齐喷嘴几何。
 
+工作流还会在计划时检查多个连接任务是否重复占用同一 BRAN 的同一端或同一 NOZZ，冲突返回 `connection_endpoint_conflict`、两个 `task_ids` 和明确的 `resource`，整包计划与分 Agent 封存都会阻断。任务绑定按大小写归一；同一 BRAN 的 head/tail 可以分别分配。数字 REF 与 task 输出绑定若可能同源但尚无证据，不猜测别名；执行前仍需刷新原生预览检查实际占用。
+
 计划阶段无法解析前序 REF 的连接返回 `deferred_dependency_preview`。执行时先验证路线创建，再用真实 BRAN/NOZZ 刷新连接预览，绑定该次 session/revision/UUID 后单次提交，独立检查双方连接引用与几何。恢复时使用连接专用 `verification_request` 和原 PML 执行状态请求；不会用要求 HREF/TREF 为空的 open-route 核验检查已连接路线。连接核实不表示整条路线几何或工程适用性已核实；Head 自动选择管材的变化需审阅。每批最多 16 个 task，因此 8 条路线各配一个连接任务正好达到上限。
 
 ## 各 Agent 分别提交，再统一封存

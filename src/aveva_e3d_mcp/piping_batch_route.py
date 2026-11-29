@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from .piping_centerline import MAX_COORDINATE_MM, _segment_distance_mm, centerline_options, plan_centerline
+from .piping_route_clearance import prepare_route_envelope, route_envelope_contact
 
 
 MAX_BATCH_ROUTES = 8
@@ -29,7 +30,8 @@ _BATCH_FIELDS = {
     "routes", "bend_radius_mm", "minimum_straight_mm", "position_tolerance_mm",
     "direction_tolerance_degrees",
 }
-_BATCH_OPTIONAL_FIELDS = {"obstacles_world_mm", "clearance_mm", "pipe_outer_radius_mm"}
+_BATCH_OPTIONAL_FIELDS = {"obstacles_world_mm", "clearance_mm", "pipe_outer_radius_mm", "route_pair_clearance"}
+_OBSTACLE_FIELDS = {"obstacles_world_mm", "clearance_mm", "pipe_outer_radius_mm"}
 _ROUTE_REQUIRED = {"route_id", "head_endpoint_index", "tail_endpoint_index"}
 _ROUTE_OVERRIDES = {"bend_radius_mm", "minimum_straight_mm", "position_tolerance_mm", "direction_tolerance_degrees"}
 _ROUTE_DIRECTION_SENSES = ("head_direction_sense", "tail_direction_sense")
@@ -51,7 +53,7 @@ def validate_batch_routes(raw: Any, endpoint_count: int) -> dict[str, Any]:
     if (not isinstance(raw, dict) or not _BATCH_FIELDS <= set(raw)
             or set(raw) - _BATCH_FIELDS - _BATCH_OPTIONAL_FIELDS):
         raise ValueError("batch route request requires " + ", ".join(sorted(_BATCH_FIELDS))
-                         + "; only obstacles_world_mm, clearance_mm and pipe_outer_radius_mm are optional")
+                         + "; only obstacles_world_mm, clearance_mm, pipe_outer_radius_mm and route_pair_clearance are optional")
     routes = raw["routes"]
     if not isinstance(routes, list) or not 1 <= len(routes) <= MAX_BATCH_ROUTES:
         raise ValueError(f"routes must contain 1 to {MAX_BATCH_ROUTES} head/tail pairs")
@@ -62,7 +64,17 @@ def validate_batch_routes(raw: Any, endpoint_count: int) -> dict[str, Any]:
         "direction_tolerance_degrees": _finite(raw["direction_tolerance_degrees"], "direction_tolerance_degrees", 0, 90),
         "routes": [],
     }
-    if set(raw) & _BATCH_OPTIONAL_FIELDS:
+    if "route_pair_clearance" in raw:
+        pair_options = raw["route_pair_clearance"]
+        required = {"clearance_mm", "pipe_outer_radius_mm", "arc_chord_error_mm"}
+        if not isinstance(pair_options, dict) or set(pair_options) != required:
+            raise ValueError("route_pair_clearance requires exactly clearance_mm, pipe_outer_radius_mm and arc_chord_error_mm")
+        result["route_pair_clearance"] = {
+            "clearance_mm": _finite(pair_options["clearance_mm"], "route_pair_clearance.clearance_mm", 0, 1_000_000),
+            "pipe_outer_radius_mm": _finite(pair_options["pipe_outer_radius_mm"], "route_pair_clearance.pipe_outer_radius_mm", 0, 1_000_000),
+            "arc_chord_error_mm": _finite(pair_options["arc_chord_error_mm"], "route_pair_clearance.arc_chord_error_mm", 0.001, 1000),
+        }
+    if set(raw) & _OBSTACLE_FIELDS:
         obstacles = raw.get("obstacles_world_mm", [])
         if not isinstance(obstacles, list) or len(obstacles) > MAX_OBSTACLES:
             raise ValueError(f"obstacles_world_mm must contain at most {MAX_OBSTACLES} WORLD AABBs")
@@ -549,7 +561,9 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
             if check["status"] == "obstacle_blocked":
                 base["status"] = "obstacle_blocked"
         output["routes"].append(base)
-    selected, global_score, explored = _choose_global_candidates(output["routes"], beam_width)
+    pair_options = options.get("route_pair_clearance")
+    selected, global_score, explored = _choose_global_candidates(output["routes"], beam_width,
+                                                                route_pair_clearance=pair_options)
     for route in output["routes"]:
         chosen = selected.get(route["route_id"])
         if chosen is not None:
@@ -569,6 +583,12 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
         report["filleted_arcs_checked"] = report["fillet_checked_candidate_count"] > 0
         report["caller_pipe_envelope_checked"] = report["checked"] and envelope_supplied
     output["batch_interactions"] = _batch_polyline_alerts(output["routes"])
+    if pair_options is not None:
+        output["route_pair_clearance"] = _batch_envelope_alerts(output["routes"], pair_options)
+        output["optimization"]["objective"].insert(0, "fewest_potential_route_envelope_contacts")
+        output["optimization"]["search"] += "; optional caller route-pair envelopes are ranked first using bounded-error fillet chords and conservative distance lower bounds"
+        output["scope"] += (" Route-pair checking ranks conservative potential contacts of selected analytic routes with "
+                            "explicit caller radii and clearance; it does not certify native pipe geometry or bind a model write.")
     if any(route["status"] != "computed" for route in output["routes"]):
         output["status"] = "partially_computed" if any(route["status"] == "computed" for route in output["routes"]) else "no_route_computed"
     return output
@@ -602,7 +622,8 @@ def _candidate_score(candidate: dict[str, Any]) -> tuple[float, int, float]:
     return (score["centerline_length_mm"], score["bend_count"], score["polyline_length_mm"])
 
 
-def _choose_global_candidates(routes: list[dict[str, Any]], beam_width: int) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, int]:
+def _choose_global_candidates(routes: list[dict[str, Any]], beam_width: int, *,
+                              route_pair_clearance: dict[str, Any] | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, int]:
     """Choose among each route's bounded feasible candidate pool with a deterministic beam."""
     candidate_routes = [(row["route_id"], row.get("_candidate_pool", row.get("candidate_previews", [])))
                         for row in routes if row.get("_candidate_pool", row.get("candidate_previews"))]
@@ -615,10 +636,15 @@ def _choose_global_candidates(routes: list[dict[str, Any]], beam_width: int) -> 
                          for _, candidates in candidate_routes]
     scores_by_route = [[_candidate_score(candidate) for candidate in candidates]
                        for _, candidates in candidate_routes]
+    envelopes_by_route = ([[prepare_route_envelope(candidate["centerline"],
+        pipe_outer_radius_mm=route_pair_clearance["pipe_outer_radius_mm"],
+        arc_chord_error_mm=route_pair_clearance["arc_chord_error_mm"]) for candidate in candidates]
+        for _, candidates in candidate_routes] if route_pair_clearance is not None else None)
     pair_contacts: dict[tuple[int, int, int, int], int] = {}
+    envelope_contacts: dict[tuple[int, int, int, int], int] = {}
     states: list[dict[str, Any]] = [{
         "selected": [], "candidate_indices": [], "contact_count": 0, "centerline_length_mm": 0.0,
-        "bend_count": 0, "polyline_length_mm": 0.0,
+        "bend_count": 0, "polyline_length_mm": 0.0, "envelope_contact_count": 0,
     }]
     expanded = 0
     for route_index, (route_id, candidates) in enumerate(candidate_routes):
@@ -627,6 +653,7 @@ def _choose_global_candidates(routes: list[dict[str, Any]], beam_width: int) -> 
             for candidate_index, candidate in enumerate(candidates):
                 expanded += 1
                 added_contacts = 0
+                added_envelope_contacts = 0
                 for prior_route_index, (prior_id, _) in enumerate(state["selected"]):
                     prior_candidate_index = state["candidate_indices"][prior_route_index]
                     pair_key = (prior_route_index, prior_candidate_index, route_index, candidate_index)
@@ -637,17 +664,27 @@ def _choose_global_candidates(routes: list[dict[str, Any]], beam_width: int) -> 
                             route_id, vertices_by_route[route_index][candidate_index]))
                         pair_contacts[pair_key] = count
                     added_contacts += count
+                    if envelopes_by_route is not None:
+                        potential = envelope_contacts.get(pair_key)
+                        if potential is None:
+                            potential = int(route_envelope_contact(
+                                envelopes_by_route[prior_route_index][prior_candidate_index],
+                                envelopes_by_route[route_index][candidate_index],
+                                clearance_mm=route_pair_clearance["clearance_mm"]) is not None)
+                            envelope_contacts[pair_key] = potential
+                        added_envelope_contacts += potential
                 score = scores_by_route[route_index][candidate_index]
                 next_states.append({
                     "selected": [*state["selected"], (route_id, candidate)],
                     "candidate_indices": [*state["candidate_indices"], candidate_index],
                     "contact_count": state["contact_count"] + added_contacts,
+                    "envelope_contact_count": state["envelope_contact_count"] + added_envelope_contacts,
                     "centerline_length_mm": state["centerline_length_mm"] + score[0],
                     "bend_count": state["bend_count"] + score[1],
                     "polyline_length_mm": state["polyline_length_mm"] + score[2],
                 })
         next_states.sort(key=lambda state: (
-            state["contact_count"], state["centerline_length_mm"], state["bend_count"],
+            state["envelope_contact_count"], state["contact_count"], state["centerline_length_mm"], state["bend_count"],
             state["polyline_length_mm"], tuple(item[1]["candidate_id"] for item in state["selected"]),
         ))
         states = next_states[:beam_width]
@@ -660,7 +697,38 @@ def _choose_global_candidates(routes: list[dict[str, Any]], beam_width: int) -> 
         "total_polyline_length_mm": best["polyline_length_mm"],
         "candidate_ids": [candidate["candidate_id"] for _, candidate in best["selected"]],
     }
+    if route_pair_clearance is not None:
+        score["selected_potential_route_envelope_contact_count"] = best["envelope_contact_count"]
     return selected, score, expanded
+
+
+def _batch_envelope_alerts(routes: list[dict[str, Any]], options: dict[str, Any]) -> dict[str, Any]:
+    """Explain the selected route-pair checks separately from polyline alerts."""
+    selected = [(row["route_id"], prepare_route_envelope(row["selected"]["centerline"],
+        pipe_outer_radius_mm=options["pipe_outer_radius_mm"],
+        arc_chord_error_mm=options["arc_chord_error_mm"])) for row in routes if row.get("selected")]
+    alerts = []
+    for (first_id, first), (second_id, second) in itertools.combinations(selected, 2):
+        contact = route_envelope_contact(first, second, clearance_mm=options["clearance_mm"])
+        if contact is not None:
+            alerts.append({"code": "potential_route_envelope_contact", "route_ids": [first_id, second_id], **contact})
+    all_routes_selected = len(selected) == len(routes)
+    pair_count = len(selected) * (len(selected) - 1) // 2
+    return {
+        "enabled": True, "options": dict(options), "checked": pair_count > 0,
+        "complete": all_routes_selected, "all_requested_routes_selected": all_routes_selected,
+        "selected_route_count": len(selected), "pair_count": pair_count,
+        "potential_contact_pair_count": len(alerts), "alerts": alerts,
+        "clearance_satisfied_for_supplied_envelopes": (not alerts if pair_count > 0 and all_routes_selected else None),
+        "status": ("potential_contacts_found" if alerts else "partial_route_selection" if not all_routes_selected
+                   else "no_route_pairs" if not pair_count else "clear_for_supplied_envelopes"),
+        "route_envelopes": [{"route_id": route_id, **envelope.summary} for route_id, envelope in selected],
+        "actual_pipe_size_verified": False, "model_write_constraints_bound": False,
+        "scope": "Selected analytic straight segments and circular fillets only, with uniform explicit caller pipe outer radius and clearance. "
+                 "Bounded arc chords retain their actual error bounds, including when capped. Alerts are conservative possible contacts, "
+                 "not exact clashes. Any separation result applies only to these supplied analytic envelopes at the retained error bounds. The bounded beam may miss better "
+                 "combinations. Unselected candidates, native pipe/catalogue dimensions, model obstacles and future writes are not certified.",
+    }
 
 
 def _batch_polyline_alerts(routes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -683,8 +751,15 @@ def batch_route_schema() -> dict[str, Any]:
     """MCP-friendly schema fragment for a caller-provided batch request."""
     return {
         "type": "object",
-        "description": "Read-only batch analytic pipe-route optimisation. Supply explicit endpoint indices and shared geometric constraints; optional per-route constraints override those values. Optional head/tail direction senses restrict start-to-end travel tangents relative to native PDIR; omission searches both senses without inferring an equipment connection side. An endpoint-to-endpoint straight is checked without artificial lead points, so short straight connections need only satisfy minimum straight and endpoint tangent constraints. Other candidates use lead length, defaulting to bend radius plus minimum straight under a 90-degree tangent rule. Only candidates with 90-degree bends are retained; all feasible candidates from the bounded route search (at most 32 per route, or 80 with supplied obstacles) are combined using a beam of at most 64 states, first minimizing input-polyline contacts. Optional WORLD AABBs add bounded envelope detours and reject input segments or analytic 90-degree fillet arcs touching padding-expanded boxes. Padding is clearance_mm plus explicit pipe_outer_radius_mm, default 0; no outside radius is inferred from nominal bore. Expansion conservatively checks a caller envelope, not exact net clearance. Actual pipe outside diameter and unprovided model geometry are not verified. The top five single-route candidates are returned as previews; global selection can be outside those previews and includes its single_route_rank. This is not full-model clash or engineering validation.",
+        "description": "Read-only batch analytic pipe-route optimisation. Supply explicit endpoint indices and shared geometric constraints; optional per-route constraints override those values. Optional head/tail direction senses restrict start-to-end travel tangents relative to native PDIR; omission searches both senses without inferring an equipment connection side. An endpoint-to-endpoint straight is checked without artificial lead points, so short straight connections need only satisfy minimum straight and endpoint tangent constraints. Other candidates use lead length, defaulting to bend radius plus minimum straight under a 90-degree tangent rule. Only candidates with 90-degree bends are retained; all feasible candidates from the bounded route search (at most 32 per route, or 80 with supplied obstacles) are combined using a beam of at most 64 states, first minimizing input-polyline contacts by default. Optional route_pair_clearance ranks conservative potential contacting route pairs before that objective, using actual straight/fillet elements, explicit uniform caller radius and gap, and bounded arc chord errors. It reports remaining alerts independently; computation does not guarantee requested clearance. Optional WORLD AABBs add bounded envelope detours and reject input segments or analytic 90-degree fillet arcs touching padding-expanded boxes. Padding is clearance_mm plus explicit pipe_outer_radius_mm, default 0; no outside radius is inferred from nominal bore. Expansion conservatively checks a caller envelope, not exact net clearance. Actual pipe outside diameter and unprovided model geometry are not verified. The top five single-route candidates are returned as previews; global selection can be outside those previews and includes its single_route_rank. This is not full-model clash or engineering validation.",
         "properties": {
+            "route_pair_clearance": {"type": "object", "additionalProperties": False,
+                "description": "Optional independent route-to-route constraint for all selected analytic routes. The beam first minimizes conservative potential contacting route pairs; a computed result may still contain alerts. Explicit uniform radius is not inferred from bore or bound to native creation. Chord subdivision is bounded, with actual larger error retained when capped.",
+                "properties": {
+                    "clearance_mm": {"type": "number", "minimum": 0, "maximum": 1_000_000},
+                    "pipe_outer_radius_mm": {"type": "number", "minimum": 0, "maximum": 1_000_000},
+                    "arc_chord_error_mm": {"type": "number", "minimum": 0.001, "maximum": 1000}},
+                "required": ["clearance_mm", "pipe_outer_radius_mm", "arc_chord_error_mm"]},
             "routes": {"type": "array", "minItems": 1, "maxItems": MAX_BATCH_ROUTES, "items": {
                 "type": "object", "additionalProperties": False,
                 "properties": {

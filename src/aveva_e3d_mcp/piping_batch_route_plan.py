@@ -166,7 +166,7 @@ def _fault_result(result: dict[str, Any], exc: Any) -> bool:
 def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[str, Any]:
     required = {"endpoints", "routes", "bend_radius_mm", "minimum_straight_mm",
                 "position_tolerance_mm", "direction_tolerance_degrees"}
-    allowed = required | {"obstacles_world_mm", "clearance_mm", "pipe_outer_radius_mm"}
+    allowed = required | {"obstacles_world_mm", "clearance_mm", "pipe_outer_radius_mm", "route_pair_clearance"}
     if not isinstance(args, dict) or not required <= set(args) or set(args) - allowed:
         raise ValueError("Batch route planning requires endpoints, routes and explicit geometric constraints")
     endpoints = _endpoints(args.get("endpoints"))
@@ -188,6 +188,7 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
                  "describe the bound native reads; optimization_complete separately says whether every requested pair has a ranked route. "
                  "Optional caller-supplied WORLD AABBs are checked against input polylines and analytic 90-degree fillets, "
                  "padded by explicit clearance and optional caller pipe outer radius. "
+                 "Optional route-pair envelopes rank potential contacts with bounded arc chord errors and explicit caller sizes. "
                  "No model write, endpoint connection, automatic obstacle discovery, actual pipe-size validation "
                  "or engineering suitability verdict is performed.",
     }
@@ -265,6 +266,21 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
     result["optimization"] = optimize_batch_routes(batch_request, endpoint_groups)
     for route in result["optimization"].get("routes", []):
         route["native_route_create_geometry"] = _create_geometry_draft(route, endpoint_groups)
+        draft = route["native_route_create_geometry"]
+        optimization = result["optimization"]
+        if draft is not None and any(key in optimization for key in ("supplied_obstacle_filter", "route_pair_clearance")):
+            summary = {
+                "model_write_constraints_bound": False,
+                "native_spatial_revalidation_supported": False,
+                "scope": "Planning evidence for the selected batch only. These constraints are not native create/connect arguments and are not rechecked by those writers; refresh the native endpoints and spatial planning before execution.",
+            }
+            for key in ("supplied_obstacle_filter", "route_pair_clearance"):
+                if key in optimization:
+                    summary[key] = deepcopy(optimization[key])
+            selected_check = (route.get("selected") or {}).get("obstacle_check")
+            if selected_check is not None:
+                summary["selected_obstacle_check"] = deepcopy(selected_check)
+            draft["planning_constraints_summary"] = summary
     result["optimization_complete"] = result["optimization"].get("status") == "computed"
     native_reads_complete = agreement is True
     for key, request in group_requests.items():
@@ -280,6 +296,11 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
     result["success"] = native_reads_complete
     result["status"] = ("route_candidates_ready" if result["optimization_complete"] else
                          result["optimization"].get("status", "optimization_unavailable")) if native_reads_complete else "partial_or_unknown"
+    pair_report = result["optimization"].get("route_pair_clearance")
+    if pair_report is not None:
+        result["route_pair_clearance_satisfied"] = pair_report["clearance_satisfied_for_supplied_envelopes"]
+        if native_reads_complete and result["optimization_complete"] and result["route_pair_clearance_satisfied"] is False:
+            result["status"] = "route_candidates_need_clearance_review"
     if agreement is not True:
         result["read_errors"].append({"stage": "context_after", "code": "context_unknown" if agreement is None else "context_changed",
                                       "message": "Session, build, project, MDB or current element changed or could not be verified across endpoint reads"})
@@ -312,7 +333,10 @@ def register_piping_batch_route_plan(server: McpServer, bridge: BridgeClient) ->
         "it is not inferred from nominal bore or verified against the catalogue. The beam search combines "
         "all feasible candidates from the bounded search, "
         "while returning only the top five single-route previews; the global selection reports its local rank. It uses a bounded "
-        "64-state search that first minimizes input-polyline contacts across the batch. Optional head_direction_sense and "
+        "64-state search that minimizes input-polyline contacts across the batch by default. Optional "
+        "route_pair_clearance enables bounded-error fillet/straight envelope checks with explicit uniform pipe radius and gap, "
+        "ranking potential contacting route pairs before the usual objective. Ranked geometry may still have clearance alerts. "
+        "Optional head_direction_sense and "
         "tail_direction_sense fix each route's departure and arrival tangent relative to native PDIR; omitted senses search both "
         "directions. A computed candidate uses only 90-degree "
         "turns supported by the current fixed ELBO creator. The geometry draft also reports each selected P-point's PCREF "
