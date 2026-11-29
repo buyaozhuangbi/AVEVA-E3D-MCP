@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from aveva_e3d_mcp.bridge import BridgeClient
 from aveva_e3d_mcp.config import Settings
 from aveva_e3d_mcp.piping_batch_route_plan import TOOL, piping_batch_route_plan, register_piping_batch_route_plan
+from aveva_e3d_mcp.piping_native_route import _parameters
 from aveva_e3d_mcp.protocol import McpServer, _schema_matches
 
 
@@ -63,6 +65,11 @@ def point_reply(refno, kind, numbers):
             "direction": {"attribute": "PDIR", "available": True,
                           "x": direction[0], "y": direction[1], "z": direction[2]},
             "bore": {"attribute": "PPBO", "available": True, "unit": "mm", "value_mm": 100},
+            "connection_reference": {"attribute": "PCREF", "available": True,
+                "raw_integers": [0, 0, 0, 0], "encoded_type": 0,
+                "encoded_point_number": 0, "point_number": None,
+                "reference_pair": [0, 0], "encoding_status": "unset", "resolution_complete": True,
+                "reference": {"status": "unset", "refno": None}},
         })
     sample = {"project": "APS", "mdb": "ALL", "current_element": "=1/44",
               "current_element_type": "EQUI"}
@@ -76,14 +83,14 @@ def point_reply(refno, kind, numbers):
             "ce_before": "=1/44", "ce_after": "=1/44", "identity_unchanged": True, "ce_unchanged": True}}
 
 
-def run(args=ARGS, *, contexts=None, bad_ref=False):
+def run(args=ARGS, *, contexts=None, bad_ref=False, reply_factory=point_reply):
     bridge = BridgeClient(SETTINGS)
     snapshots = list(contexts or [context(), context()])
     calls = []
 
     def read_points(refno, wrt, numbers, *, expected_type):
         calls.append((refno, wrt, list(numbers), expected_type))
-        reply = point_reply(refno, expected_type, numbers)
+        reply = reply_factory(refno, expected_type, numbers)
         if bad_ref and refno == "=1/20":
             reply["result"]["element"]["refno"] = "=1/999"
         return reply
@@ -108,6 +115,10 @@ def test_batches_endpoint_reads_and_computes_a_ranked_route_without_model_writes
     assert [row["point_number"] for row in draft["endpoints"]] == [1, 2]
     assert draft["centerline"]["start_endpoint_index"] == 0
     assert draft["centerline"]["end_endpoint_index"] == 1
+    assert draft["link_preflight"]["status"] == "all_selected_pcref_unset"
+    assert [row["pcref_state"] for row in draft["link_preflight"]["targets"]] == ["unset", "unset"]
+    assert draft["link_preflight"]["connection_compatibility_verified"] is False
+    assert draft["link_preflight"]["connect_operation_performed"] is False
     assert result["optimization"]["optimization"]["execution_prepared"] is False
     assert result["optimization"]["batch_interactions"]["alerts"] == []
 
@@ -130,6 +141,113 @@ def test_multiple_points_on_one_native_element_are_read_in_one_group():
         "computed", "no_geometrically_fitting_candidate", "endpoint_position_unavailable",
         "endpoint_direction_unavailable", "head_and_tail_resolve_to_same_p_point",
     }
+
+
+def test_selected_endpoint_pcref_assignment_is_exposed_without_claiming_link_compatibility():
+    def read_points(refno, kind, numbers):
+        reply = point_reply(refno, kind, numbers)
+        if refno == "=1/20":
+            reply["result"]["points"][0]["connection_reference"].update(
+                raw_integers=[1, 25, 0, 1], encoded_type=0, encoded_point_number=1, point_number=1,
+                reference_pair=[1, 25], encoding_status="native_reference_pair",
+                resolution_complete=False, reference={"status": "unresolved", "refno": "=1/25"})
+        return reply
+
+    result, _ = run(reply_factory=read_points)
+
+    review = result["optimization"]["routes"][0]["native_route_create_geometry"]["link_preflight"]
+    assert review["status"] == "at_least_one_selected_pcref_assigned"
+    assert [row["pcref_state"] for row in review["targets"]] == ["unset", "assigned_unresolved"]
+    assert review["connection_compatibility_verified"] is False
+    assert review["connect_operation_performed"] is False
+
+
+def test_named_endpoints_are_resolved_into_canonical_native_create_arguments():
+    args = deepcopy(ARGS)
+    args["endpoints"][0]["refno"] = "/N1"
+    args["endpoints"][1]["refno"] = "/N2"
+
+    def read_points(refno, kind, numbers):
+        reply = point_reply("=1/10" if refno == "/N1" else "=1/20", kind, numbers)
+        reply["result"]["element"]["name"] = refno
+        return reply
+
+    result, calls = run(args, reply_factory=read_points)
+    draft = result["optimization"]["routes"][0]["native_route_create_geometry"]
+
+    assert result["success"] is True and result["optimization_complete"] is True
+    assert [call[0] for call in calls] == ["/N1", "/N2"]
+    assert draft["endpoints"] == ENDPOINTS
+    assert [row["refno"] for row in draft["link_preflight"]["targets"]] == ["=1/10", "=1/20"]
+    assert [row["requested_refno"] for row in draft["link_preflight"]["targets"]] == ["/N1", "/N2"]
+    request, dry_run = _parameters({
+        "parent_refno": "=1/900", "pipe_name": "/P1", "template_branch_refno": "=1/901",
+        "template_elbow_refno": "=1/902", "endpoints": draft["endpoints"], "centerline": draft["centerline"],
+    })
+    assert request["endpoints"] == ENDPOINTS
+    assert dry_run is True
+    assert [row["refno"] for row in args["endpoints"]] == ["/N1", "/N2"]
+
+
+@pytest.mark.parametrize("native_refno", ["/N1", "=01/10", "=1/00", "=2147483648/10"])
+def test_named_endpoint_requires_canonical_int32_native_identity_for_create_draft(native_refno):
+    args = deepcopy(ARGS)
+    args["endpoints"][0]["refno"] = "/N1"
+
+    def read_points(refno, kind, numbers):
+        reply = point_reply("=1/10" if refno == "/N1" else refno, kind, numbers)
+        if refno == "/N1":
+            reply["result"]["element"].update(refno=native_refno, name=refno)
+        return reply
+
+    result, _ = run(args, reply_factory=read_points)
+    assert result["optimization_complete"] is True
+    assert result["optimization"]["routes"][0]["native_route_create_geometry"] is None
+
+
+def test_selected_endpoint_direction_constraints_survive_native_create_handoff_and_schema():
+    args = deepcopy(ARGS)
+    args["routes"][0].update(head_direction_sense=1, tail_direction_sense=-1)
+    result, _ = run(args)
+    draft = result["optimization"]["routes"][0]["native_route_create_geometry"]
+    assert result["optimization_complete"] is True
+    assert draft["centerline"]["start_direction_sense"] == 1
+    assert draft["centerline"]["end_direction_sense"] == -1
+    server = McpServer("batch-route-test", "0")
+    register_piping_batch_route_plan(server, BridgeClient(SETTINGS))
+    tool = server._dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"][0]
+    assert _schema_matches(args, tool["inputSchema"]) is True
+    for field, invalid in (("head_direction_sense", True), ("tail_direction_sense", 0)):
+        malformed = deepcopy(args)
+        malformed["routes"][0][field] = invalid
+        assert _schema_matches(malformed, tool["inputSchema"]) is False
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda point, native: point["connection_reference"].pop("raw_integers"),
+    lambda point, native: point["connection_reference"].update(raw_integers=[1, 25, 0, 0]),
+    lambda point, native: point["connection_reference"].update(encoded_type=710633),
+    lambda point, native: point["connection_reference"].update(error="read failed"),
+    lambda point, native: point["connection_reference"].update(reference={"status": "resolved", "refno": "=1/25"}),
+    lambda point, native: point["connection_reference"].update(point_number=1),
+    lambda point, native: point.update(errors={"connection_reference": "read failed"}),
+    lambda point, native: native.update(errors={"P2.connection_reference": "read failed"}),
+])
+def test_errored_or_contradictory_pcref_is_unknown_in_geometry_draft(mutate):
+    def read_points(refno, kind, numbers):
+        reply = point_reply(refno, kind, numbers)
+        if refno == "=1/20":
+            mutate(reply["result"]["points"][0], reply["result"])
+            reply["result"]["complete"] = False
+        return reply
+
+    result, _ = run(reply_factory=read_points)
+    assert result["optimization_complete"] is True
+    assert result["native_observations_complete"] is False
+    review = result["optimization"]["routes"][0]["native_route_create_geometry"]["link_preflight"]
+    assert review["status"] == "unknown"
+    assert [row["pcref_state"] for row in review["targets"]] == ["unset", "unknown"]
+    assert review["connection_compatibility_verified"] is False
 
 
 def test_context_drift_keeps_optimization_unbound_and_incomplete():

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 
@@ -140,9 +141,69 @@ def _native_vector(field: Any, *, position: bool) -> list[float] | None:
     return vector
 
 
+def _connection_reference_state(value: Any) -> str:
+    """Classify only native PCREF assignment evidence, never compatibility."""
+    if (not isinstance(value, dict) or value.get("attribute") != "PCREF"
+            or value.get("available") is not True or value.get("error") is not None
+            or value.get("reason") is not None):
+        return "unknown"
+    raw = value.get("raw_integers")
+    pair = value.get("reference_pair")
+    if (not isinstance(raw, list) or len(raw) != 4
+            or any(type(item) is not int or not -(2 ** 31) <= item < 2 ** 31 for item in raw)
+            or not isinstance(pair, list) or len(pair) != 2
+            or any(type(item) is not int for item in pair) or pair != raw[:2]
+            or type(value.get("encoded_type")) is not int or value["encoded_type"] != raw[2]
+            or type(value.get("encoded_point_number")) is not int or value["encoded_point_number"] != raw[3]):
+        return "unknown"
+    reference = value.get("reference")
+    if not isinstance(reference, dict) or reference.get("error") is not None:
+        return "unknown"
+    status = reference.get("status")
+    if pair == [0, 0]:
+        # The bridge defines unset by the reference pair, not the raw tail.
+        return "unset" if (status == "unset" and reference.get("refno") is None
+                            and value.get("encoding_status") == "unset"
+                            and value.get("resolution_complete") is True
+                            and value.get("point_number") is None) else "unknown"
+    if pair[0] <= 0 or pair[1] < 0 or status not in ("resolved", "unresolved"):
+        return "unknown"
+    if (type(value.get("point_number")) is not int or value["point_number"] != abs(raw[3])
+            or value.get("resolution_complete") is not (status == "resolved")):
+        return "unknown"
+    encoded_refno = f"={pair[0]}/{pair[1]}"
+    if raw[2] == 710633:
+        # An implicit tube's pair identifies its anchor, not the resolved tube.
+        anchor = value.get("anchor_reference")
+        if (not isinstance(anchor, dict) or anchor.get("error") is not None
+                or anchor.get("refno") != encoded_refno
+                or anchor.get("status") not in ("resolved", "unresolved")):
+            return "unknown"
+        expected_encoding = "resolved_implicit_tube" if status == "resolved" else "unresolved_implicit_tube"
+        if status == "resolved" and (anchor.get("status") != "resolved" or reference.get("type") != "TUBI"):
+            return "unknown"
+        if status == "unresolved" and reference.get("refno") is not None:
+            return "unknown"
+    else:
+        expected_encoding = "nozzle_point_decoded" if raw[3] < 0 else "native_reference_pair"
+        if reference.get("refno") != encoded_refno:
+            return "unknown"
+    if value.get("encoding_status") != expected_encoding:
+        return "unknown"
+    if status == "resolved":
+        refno, kind = reference.get("refno"), reference.get("type")
+        match = re.fullmatch(r"=([1-9][0-9]{0,9})/(0|[1-9][0-9]{0,9})", refno) if isinstance(refno, str) else None
+        if (match is None or any(int(component) >= 2 ** 31 for component in match.groups())
+                or not isinstance(kind, str) or not kind.strip()):
+            return "unknown"
+        return "resolved"
+    return "assigned_unresolved"
+
+
 def _endpoint(groups: list[dict[str, Any]], index: int) -> dict[str, Any]:
     result: dict[str, Any] = {"endpoint_index": index, "position_world_mm": None, "pdir_world": None,
-                              "element": None, "point_number": None, "errors": []}
+                              "element": None, "point_number": None,
+                              "connection_reference_state": "unknown", "errors": []}
     if index >= len(groups):
         result["errors"].append("endpoint_not_observed")
         return result
@@ -167,19 +228,28 @@ def _endpoint(groups: list[dict[str, Any]], index: int) -> dict[str, Any]:
         result["errors"].append("endpoint_point_not_uniquely_observed")
         return result
     point = selected[0]
+    point_errors = point.get("errors")
+    native_errors = native.get("errors")
+
+    def has_field_error(field: str) -> bool:
+        return ((isinstance(point_errors, dict) and point_errors.get(field) is not None)
+                or (isinstance(native_errors, dict) and native_errors.get(f"P{number}.{field}") is not None))
+
     exists = point.get("exists")
     if (not isinstance(exists, dict) or exists.get("available") is not True or exists.get("value") is not True
-            or exists.get("attribute") != "PPEXST" or exists.get("error") is not None):
+            or exists.get("attribute") != "PPEXST" or exists.get("error") is not None
+            or exists.get("reason") is not None
+            or has_field_error("exists")):
         result["errors"].append("endpoint_existence_unverified")
         return result
     result.update(element=native.get("element"), point_number=number)
-    point_errors = point.get("errors")
-    native_errors = native.get("errors")
+    error_maps_valid = all("errors" not in row or isinstance(row["errors"], dict) for row in (point, native))
+    if error_maps_valid and not has_field_error("connection_reference"):
+        result["connection_reference_state"] = _connection_reference_state(point.get("connection_reference"))
     for field, output in (("position", "position_world_mm"), ("direction", "pdir_world")):
         vector = _native_vector(point.get(field), position=field == "position")
         # A contradictory per-field error must not be hidden by available=true.
-        if ((isinstance(point_errors, dict) and point_errors.get(field)) or
-                (isinstance(native_errors, dict) and native_errors.get(f"P{number}.{field}"))):
+        if has_field_error(field):
             vector = None
         result[output] = vector
         if vector is None:

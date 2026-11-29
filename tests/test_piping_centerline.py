@@ -85,6 +85,164 @@ def test_right_angle_run_lengths_and_analytic_bend():
     assert_analytic_continuity(result)
 
 
+def native_pcref(pair=(0, 0), encoded_type=0, encoded_point=0, *, resolved=False):
+    value = {
+        "attribute": "PCREF", "available": True, "error": None, "reason": None,
+        "raw_integers": [*pair, encoded_type, encoded_point], "reference_pair": list(pair),
+        "encoded_type": encoded_type, "encoded_point_number": encoded_point,
+        "point_number": None, "encoding_status": "unset", "resolution_complete": True,
+        "reference": {"status": "unset", "refno": None},
+    }
+    if pair != (0, 0):
+        value.update(point_number=abs(encoded_point), resolution_complete=resolved,
+                     encoding_status="nozzle_point_decoded" if encoded_point < 0 else "native_reference_pair",
+                     reference={"status": "resolved" if resolved else "unresolved", "refno": f"={pair[0]}/{pair[1]}"})
+        if resolved:
+            value["reference"]["type"] = "NOZZ"
+        if encoded_type == 710633:
+            value["anchor_reference"] = {"status": "resolved", "refno": f"={pair[0]}/{pair[1]}", "type": "ELBO"}
+            value["encoding_status"] = "resolved_implicit_tube" if resolved else "unresolved_implicit_tube"
+            value["reference"] = {"status": "resolved" if resolved else "unresolved",
+                                  "refno": "=1/987" if resolved else None, "error": None}
+            if resolved:
+                value["reference"]["type"] = "TUBI"
+    return value
+
+
+def test_endpoint_pcref_state_is_reported_without_inference_from_missing_or_partial_data():
+    groups = endpoints()
+    groups[0]["response"]["result"]["points"][0]["connection_reference"] = native_pcref()
+    groups[1]["response"]["result"]["points"][0]["connection_reference"] = native_pcref((1, 100))
+    result = plan(groups=groups)
+    assert result["endpoints"]["start"]["connection_reference_state"] == "unset"
+    assert result["endpoints"]["end"]["connection_reference_state"] == "assigned_unresolved"
+
+    groups[1]["response"]["result"]["points"][0]["connection_reference"] = {
+        "available": False, "reason": "read_failed", "error": "PCREF read failed",
+    }
+    unknown = plan(groups=groups)
+    assert unknown["endpoints"]["end"]["connection_reference_state"] == "unknown"
+
+
+@pytest.mark.parametrize("reference, expected", [
+    (native_pcref(), "unset"),
+    (native_pcref(encoded_type=710633, encoded_point=-5), "unset"),
+    (native_pcref((1, 100)), "assigned_unresolved"),
+    (native_pcref((1, 0), encoded_point=-2147483648), "assigned_unresolved"),
+    (native_pcref((1, 100), encoded_type=-99, encoded_point=-1, resolved=True), "resolved"),
+    (native_pcref((1, 100), encoded_type=710633, resolved=True), "resolved"),
+    (native_pcref((1, 100), encoded_type=710633), "assigned_unresolved"),
+])
+def test_native_pcref_valid_encodings_preserve_reference_assignment(reference, expected):
+    groups = endpoints()
+    groups[0]["response"]["result"]["points"][0]["connection_reference"] = reference
+    result = plan(groups=groups)
+    assert result["endpoints"]["start"]["connection_reference_state"] == expected
+    assert result["geometric_fit"] is True
+
+
+@pytest.mark.parametrize("reference", [
+    None, [], {},
+    {**native_pcref(), "attribute": "CREF"},
+    {**native_pcref(), "available": 1},
+    {**native_pcref(), "error": "native read failed"},
+    {**native_pcref(), "error": ""},
+    {**native_pcref(), "reason": "read_failed"},
+    {**native_pcref(), "raw_integers": None},
+    {**native_pcref(), "raw_integers": [0, 0, 0]},
+    {**native_pcref(), "raw_integers": [False, 0, 0, 0]},
+    {**native_pcref(), "raw_integers": [0, 0, 0, 2 ** 31]},
+    {**native_pcref(), "reference_pair": [1, 2]},
+    {**native_pcref(), "reference_pair": [False, 0]},
+    {**native_pcref(), "encoded_type": True},
+    {**native_pcref(), "encoded_point_number": 1},
+    {**native_pcref(), "resolution_complete": 1},
+    {**native_pcref(), "encoding_status": "native_reference_pair"},
+    {**native_pcref(), "point_number": 1},
+    {**native_pcref(), "reference": {"status": "unset", "refno": "=1/2"}},
+    {**native_pcref(), "reference": {"status": "unset", "error": "failed"}},
+    native_pcref((0, 1)), native_pcref((-1, 1)), native_pcref((1, -1)),
+    {**native_pcref((1, 100)), "reference": {"status": [], "refno": "=1/100"}},
+    {**native_pcref((1, 100)), "reference": {"status": "unset", "refno": None}},
+    {**native_pcref((1, 100)), "reference": {"status": "unresolved", "refno": "=1/101"}},
+    {**native_pcref((1, 100)), "resolution_complete": True},
+    {**native_pcref((1, 100)), "point_number": True},
+    {**native_pcref((1, 100), encoded_point=-1), "point_number": -1},
+    {**native_pcref((1, 100), resolved=True), "reference": {"status": "resolved", "refno": "=1/100"}},
+    {**native_pcref((1, 100), resolved=True), "reference": {"status": "resolved", "refno": "=1/100", "type": ""}},
+    {**native_pcref((1, 100), resolved=True), "resolution_complete": False},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "anchor_reference": None},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "anchor_reference": {"status": [], "refno": "=1/100"}},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "anchor_reference": {"status": "resolved", "refno": "=1/101"}},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "reference": {"status": "resolved", "refno": "=1/987", "type": "ELBO"}},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "reference": {"status": "resolved", "refno": "=2147483648/1", "type": "TUBI"}},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "reference": {"status": "resolved", "refno": "=1/2147483648", "type": "TUBI"}},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "reference": {"status": "resolved", "refno": "=1/" + "9" * 5000, "type": "TUBI"}},
+    {**native_pcref((1, 100), encoded_type=710633, resolved=True), "encoding_status": "unresolved_implicit_tube"},
+    {**native_pcref((1, 100), encoded_type=710633), "reference": {"status": "unresolved", "refno": "=1/987"}},
+])
+def test_partial_erroneous_or_contradictory_pcref_is_unknown(reference):
+    groups = endpoints()
+    groups[0]["response"]["result"]["points"][0]["connection_reference"] = reference
+    result = plan(groups=groups)
+    assert result["endpoints"]["start"]["connection_reference_state"] == "unknown"
+    assert result["geometric_fit"] is True
+
+
+@pytest.mark.parametrize("owner, field, error", [
+    ("point", "connection_reference", "failed"), ("native", "connection_reference", "failed"),
+    ("point", "connection_reference", ""), ("native", "connection_reference", ""),
+    ("point", "exists", "failed"), ("native", "exists", "failed"),
+    ("point", "exists", ""), ("native", "exists", ""),
+])
+def test_pcref_requires_error_free_point_existence_and_reference(owner, field, error):
+    groups = endpoints()
+    native = groups[0]["response"]["result"]
+    point = native["points"][0]
+    point["connection_reference"] = native_pcref()
+    row, key = (point, field) if owner == "point" else (native, f"P1.{field}")
+    row["errors"] = {key: error}
+    result = plan(groups=groups)
+    assert result["endpoints"]["start"]["connection_reference_state"] == "unknown"
+    if field == "exists":
+        assert result["endpoints"]["start"]["position_world_mm"] is None
+    else:
+        assert result["geometric_fit"] is True
+
+
+@pytest.mark.parametrize("change", [None, {"value": False}, {"available": False}, {"error": "failed"}, {"reason": "read_failed"}])
+def test_pcref_cannot_be_unset_when_point_existence_is_unverified(change):
+    groups = endpoints()
+    point = groups[0]["response"]["result"]["points"][0]
+    point["connection_reference"] = native_pcref()
+    point["exists"] = None if change is None else {**point["exists"], **change}
+    result = plan(groups=groups)
+    assert result["endpoints"]["start"]["connection_reference_state"] == "unknown"
+
+
+@pytest.mark.parametrize("owner", ["point", "native"])
+@pytest.mark.parametrize("errors", [None, [], "failed"])
+def test_malformed_native_error_maps_prevent_pcref_conclusions(owner, errors):
+    groups = endpoints()
+    native = groups[0]["response"]["result"]
+    point = native["points"][0]
+    point["connection_reference"] = native_pcref()
+    (point if owner == "point" else native)["errors"] = errors
+    assert plan(groups=groups)["endpoints"]["start"]["connection_reference_state"] == "unknown"
+
+
+def test_unrelated_native_field_errors_do_not_hide_verified_pcref_assignment():
+    groups = endpoints()
+    native = groups[0]["response"]["result"]
+    point = native["points"][0]
+    point["connection_reference"] = native_pcref((1, 100))
+    point.update(complete=False, errors={"position": "failed", "bore": "failed"})
+    native.update(complete=False, errors={"P1.position": "failed", "enumeration": "failed", "CREF": "failed"})
+    result = plan(groups=groups)
+    assert result["endpoints"]["start"]["position_world_mm"] is None
+    assert result["endpoints"]["start"]["connection_reference_state"] == "assigned_unresolved"
+
+
 @pytest.mark.parametrize("degrees", [1, 15, 45, 90, 120, 170])
 @pytest.mark.parametrize("plane", ["XY", "XZ", "oblique"])
 def test_arbitrary_angle_and_spatial_bends(degrees, plane):

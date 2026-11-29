@@ -18,6 +18,9 @@ from .piping_centerline import MAX_COORDINATE_MM, _segment_distance_mm, centerli
 MAX_BATCH_ROUTES = 8
 MAX_COMBINATION_BEAM_WIDTH = 64
 MAX_CANDIDATE_PREVIEWS = 5
+# One endpoint-to-endpoint straight plus at most seven unique paths between
+# lead points for each of four direction-sense pairs keeps search bounded.
+MAX_CANDIDATES_PER_ROUTE = 32
 RIGHT_ANGLE_TOLERANCE_DEGREES = 1e-6
 MAX_ROUTE_ID_LENGTH = 64
 _BATCH_FIELDS = {
@@ -26,7 +29,8 @@ _BATCH_FIELDS = {
 }
 _ROUTE_REQUIRED = {"route_id", "head_endpoint_index", "tail_endpoint_index"}
 _ROUTE_OVERRIDES = {"bend_radius_mm", "minimum_straight_mm", "position_tolerance_mm", "direction_tolerance_degrees"}
-_ROUTE_OPTIONAL = _ROUTE_OVERRIDES | {"lead_length_mm"}
+_ROUTE_DIRECTION_SENSES = ("head_direction_sense", "tail_direction_sense")
+_ROUTE_OPTIONAL = _ROUTE_OVERRIDES | {"lead_length_mm", *_ROUTE_DIRECTION_SENSES}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 
 
@@ -57,7 +61,7 @@ def validate_batch_routes(raw: Any, endpoint_count: int) -> dict[str, Any]:
     seen_endpoints: set[int] = set()
     for index, route in enumerate(routes):
         if not isinstance(route, dict) or not _ROUTE_REQUIRED <= set(route) or set(route) - _ROUTE_REQUIRED - _ROUTE_OPTIONAL:
-            raise ValueError(f"routes[{index}] requires route_id, head_endpoint_index and tail_endpoint_index, with optional geometric overrides")
+            raise ValueError(f"routes[{index}] requires route_id, head_endpoint_index and tail_endpoint_index, with optional geometric or endpoint direction constraints")
         route_id = route["route_id"]
         if not isinstance(route_id, str) or not _ID.fullmatch(route_id) or len(route_id) > MAX_ROUTE_ID_LENGTH:
             raise ValueError(f"routes[{index}].route_id must be a short printable identifier")
@@ -78,6 +82,12 @@ def validate_batch_routes(raw: Any, endpoint_count: int) -> dict[str, Any]:
             "head_endpoint_index": head,
             "tail_endpoint_index": tail,
         }
+        for key in _ROUTE_DIRECTION_SENSES:
+            if key in route and (type(route[key]) is not int or route[key] not in (-1, 1)):
+                raise ValueError(f"routes[{index}].{key} must be 1 (along native PDIR) or -1 (opposed)")
+            # Omission searches both senses. Do not infer a usable side from
+            # an element's type, or relax an explicitly chosen tangent.
+            normalized[key + "s"] = [route[key]] if key in route else [1, -1]
         for key, minimum, maximum, open_minimum in (
             ("bend_radius_mm", 0.000001, 1_000_000, True),
             ("minimum_straight_mm", 0, 1_000_000, False),
@@ -147,9 +157,10 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
 
     The global objective is minimum pairwise input-polyline contacts, then
     total analytic centreline length, fewest circular bends, and shortest
-    total polyline. Each route searches direct plus six axis orders between
-    explicit straight lead-ins; candidates with bends other than 90 degrees
-    are rejected. No obstacle clearance or engineering suitability is inferred.
+    total polyline. Each route searches an endpoint-to-endpoint straight and
+    direct plus six axis orders between explicit straight lead-ins; candidates
+    with bends other than 90 degrees are rejected. No obstacle clearance or
+    engineering suitability is inferred.
     """
     if type(beam_width) is not int or not 1 <= beam_width <= MAX_COMBINATION_BEAM_WIDTH:
         raise ValueError(f"beam_width must be an integer from 1 through {MAX_COMBINATION_BEAM_WIDTH}")
@@ -162,15 +173,17 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
         "optimization": {
             "objective": ["fewest_selected_input_polyline_contacts", "minimum_total_centerline_length_mm",
                           "fewest_total_bends", "minimum_total_polyline_length_mm"],
-            "search": "direct plus unique axis-order paths between explicit PDIR lead-ins; both endpoint direction senses; only 90-degree bends; per-route top-five candidates combined with bounded beam search",
+            "search": "endpoint-to-endpoint straight plus direct and unique axis-order paths between explicit PDIR lead-ins; caller-constrained endpoint direction senses, searching both when omitted; only 90-degree bends; all feasible bounded per-route candidates combined with beam search, while only the top five single-route previews are returned",
             "obstacle_clearance_checked": False,
             "catalogue_and_specification_checked": False,
             "execution_prepared": False,
             "combination_search": {"kind": "beam", "beam_width": beam_width,
-                                   "candidate_pool_per_route": MAX_CANDIDATE_PREVIEWS},
+                                   "candidate_pool_limit_per_route": MAX_CANDIDATES_PER_ROUTE,
+                                   "returned_single_route_previews_per_route": MAX_CANDIDATE_PREVIEWS},
         },
         "scope": "Read-only analytic route ranking only. The planner does not inspect obstacles, pipe clashes, clearance, "
-                 "catalogue or specification suitability, or native connection state, and cannot certify a safe route. "
+                 "catalogue or specification suitability, or connection compatibility. Selected endpoint PCREF assignment "
+                 "state is reference evidence only and cannot certify a safe route. "
                  "Review the selected route and independently validate it before model execution.",
     }
     identities: dict[tuple[str, str, int], str] = {}
@@ -183,6 +196,7 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
             "lead_length_mm": route["lead_length_mm"],
             "lead_length_source": route["lead_length_source"],
             "geometry_constraints": {key: route[key] for key in _ROUTE_OVERRIDES},
+            "direction_constraints": {key + "s": list(route[key + "s"]) for key in _ROUTE_DIRECTION_SENSES},
             "status": "no_geometrically_fitting_candidate",
             "candidate_count": 0,
             "selected": None,
@@ -198,8 +212,8 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
             "minimum_straight_mm": route["minimum_straight_mm"],
             "position_tolerance_mm": route["position_tolerance_mm"],
             "direction_tolerance_degrees": route["direction_tolerance_degrees"],
-            "start_direction_sense": 1,
-            "end_direction_sense": 1,
+            "start_direction_sense": route["head_direction_senses"][0],
+            "end_direction_sense": route["tail_direction_senses"][0],
         }, len(endpoint_groups))
         probe = plan_centerline(probe_options, endpoint_groups)
         start_endpoint = probe["endpoints"]["start"]
@@ -234,22 +248,31 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
             output["routes"].append(base)
             continue
         candidates: list[dict[str, Any]] = []
-        for start_sense in (1, -1):
+        for start_sense in route["head_direction_senses"]:
             start_direction = [start_sense * value for value in _unit(start_endpoint["pdir_world"])]
             start_lead = _lead(start_position, start_direction, lead_length)
-            for end_sense in (1, -1):
+            for end_sense in route["tail_direction_senses"]:
                 # The final route tangent points from the tail lead into the
                 # endpoint and therefore follows the same sense tested by
                 # plan_centerline at the end.
                 end_direction = [end_sense * value for value in _unit(end_endpoint["pdir_world"])]
                 end_lead = _lead(end_position, end_direction, -lead_length)
-                candidate_paths = _candidate_waypoints(start_lead, end_lead)
-                if any(abs(value) > MAX_COORDINATE_MM for point in (start_lead, end_lead) for value in point):
-                    base["candidate_count"] += len(candidate_paths)
-                    base["rejected_diagnostics"]["candidate_coordinate_out_of_range"] = base["rejected_diagnostics"].get("candidate_coordinate_out_of_range", 0) + len(candidate_paths)
-                    continue
+                # Straight connections need no bend tangent allowance. A
+                # lead-only search would reject valid short spools when the
+                # two generated lead points meet or pass one another.
+                candidate_paths = [("endpoint_direct", []), *_candidate_waypoints(start_lead, end_lead)]
+                leads_in_range = all(abs(value) <= MAX_COORDINATE_MM
+                                     for point in (start_lead, end_lead) for value in point)
                 for candidate_name, tangent_path in candidate_paths:
-                    waypoints = [list(start_lead), *[list(point) for point in tangent_path[1:-1]], list(end_lead)]
+                    base["candidate_count"] += 1
+                    if candidate_name == "endpoint_direct":
+                        waypoints = []
+                    elif not leads_in_range:
+                        base["rejected_diagnostics"]["candidate_coordinate_out_of_range"] = (
+                            base["rejected_diagnostics"].get("candidate_coordinate_out_of_range", 0) + 1)
+                        continue
+                    else:
+                        waypoints = [list(start_lead), *[list(point) for point in tangent_path[1:-1]], list(end_lead)]
                     candidate_options = centerline_options({
                         "start_endpoint_index": head_index,
                         "end_endpoint_index": tail_index,
@@ -262,7 +285,6 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
                         "end_direction_sense": end_sense,
                     }, len(endpoint_groups))
                     planned = plan_centerline(candidate_options, endpoint_groups)
-                    base["candidate_count"] += 1
                     bend_angles = [item.get("turn_degrees") for item in planned.get("bend_candidates", [])]
                     non_right_angles = [angle for angle in bend_angles
                                         if type(angle) not in (int, float) or
@@ -295,9 +317,15 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
                             base["rejected_diagnostics"][code] = base["rejected_diagnostics"].get(code, 0) + 1
         if candidates:
             candidates.sort(key=lambda row: (row["_score"], row["candidate_id"]))
-            base["candidate_previews"] = [{
-                key: value for key, value in candidate.items() if key != "_score"
-            } for candidate in candidates[:MAX_CANDIDATE_PREVIEWS]]
+            candidate_pool = []
+            for rank, candidate in enumerate(candidates, start=1):
+                public_candidate = {key: value for key, value in candidate.items() if key != "_score"}
+                public_candidate["single_route_rank"] = rank
+                candidate_pool.append(public_candidate)
+            base["candidate_previews"] = candidate_pool[:MAX_CANDIDATE_PREVIEWS]
+            # The bounded full pool is internal to this call. A globally
+            # selected candidate may rank below the public single-route top 5.
+            base["_candidate_pool"] = candidate_pool
             base.update(status="computed")
         output["routes"].append(base)
     selected, global_score, explored = _choose_global_candidates(output["routes"], beam_width)
@@ -306,6 +334,7 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
         if chosen is not None:
             route["selected"] = chosen
             route["globally_selected"] = True
+        route.pop("_candidate_pool", None)
     output["optimization"]["combination_search"].update(
         routes_combined=len(selected), expanded_states=explored,
         selected_score=global_score,
@@ -345,43 +374,58 @@ def _candidate_score(candidate: dict[str, Any]) -> tuple[float, int, float]:
 
 
 def _choose_global_candidates(routes: list[dict[str, Any]], beam_width: int) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, int]:
-    """Choose among each route's bounded top candidates with a deterministic beam."""
-    candidate_routes = [(row["route_id"], row["candidate_previews"])
-                        for row in routes if row.get("candidate_previews")]
+    """Choose among each route's bounded feasible candidate pool with a deterministic beam."""
+    candidate_routes = [(row["route_id"], row.get("_candidate_pool", row.get("candidate_previews", [])))
+                        for row in routes if row.get("_candidate_pool", row.get("candidate_previews"))]
     if not candidate_routes:
         return {}, None, 0
+    # Candidate geometry is immutable for this search. The same route/candidate
+    # pair appears in many beam states; measure it once with local numeric keys
+    # so duplicate or caller-chosen display identifiers cannot alias the cache.
+    vertices_by_route = [[_candidate_vertices(candidate) for candidate in candidates]
+                         for _, candidates in candidate_routes]
+    scores_by_route = [[_candidate_score(candidate) for candidate in candidates]
+                       for _, candidates in candidate_routes]
+    pair_contacts: dict[tuple[int, int, int, int], int] = {}
     states: list[dict[str, Any]] = [{
-        "selected": [], "alerts": [], "centerline_length_mm": 0.0,
+        "selected": [], "candidate_indices": [], "contact_count": 0, "centerline_length_mm": 0.0,
         "bend_count": 0, "polyline_length_mm": 0.0,
     }]
     expanded = 0
-    for route_id, candidates in candidate_routes:
+    for route_index, (route_id, candidates) in enumerate(candidate_routes):
         next_states = []
         for state in states:
-            for candidate in candidates:
+            for candidate_index, candidate in enumerate(candidates):
                 expanded += 1
-                vertices = _candidate_vertices(candidate)
-                added_alerts = []
-                for prior_id, prior_candidate in state["selected"]:
-                    added_alerts.extend(_polyline_pair_alerts(
-                        prior_id, _candidate_vertices(prior_candidate), route_id, vertices))
-                score = _candidate_score(candidate)
+                added_contacts = 0
+                for prior_route_index, (prior_id, _) in enumerate(state["selected"]):
+                    prior_candidate_index = state["candidate_indices"][prior_route_index]
+                    pair_key = (prior_route_index, prior_candidate_index, route_index, candidate_index)
+                    count = pair_contacts.get(pair_key)
+                    if count is None:
+                        count = len(_polyline_pair_alerts(
+                            prior_id, vertices_by_route[prior_route_index][prior_candidate_index],
+                            route_id, vertices_by_route[route_index][candidate_index]))
+                        pair_contacts[pair_key] = count
+                    added_contacts += count
+                score = scores_by_route[route_index][candidate_index]
                 next_states.append({
                     "selected": [*state["selected"], (route_id, candidate)],
-                    "alerts": [*state["alerts"], *added_alerts],
+                    "candidate_indices": [*state["candidate_indices"], candidate_index],
+                    "contact_count": state["contact_count"] + added_contacts,
                     "centerline_length_mm": state["centerline_length_mm"] + score[0],
                     "bend_count": state["bend_count"] + score[1],
                     "polyline_length_mm": state["polyline_length_mm"] + score[2],
                 })
         next_states.sort(key=lambda state: (
-            len(state["alerts"]), state["centerline_length_mm"], state["bend_count"],
+            state["contact_count"], state["centerline_length_mm"], state["bend_count"],
             state["polyline_length_mm"], tuple(item[1]["candidate_id"] for item in state["selected"]),
         ))
         states = next_states[:beam_width]
     best = states[0]
     selected = {route_id: candidate for route_id, candidate in best["selected"]}
     score = {
-        "selected_polyline_contact_count": len(best["alerts"]),
+        "selected_polyline_contact_count": best["contact_count"],
         "total_centerline_length_mm": best["centerline_length_mm"],
         "total_bend_count": best["bend_count"],
         "total_polyline_length_mm": best["polyline_length_mm"],
@@ -410,7 +454,7 @@ def batch_route_schema() -> dict[str, Any]:
     """MCP-friendly schema fragment for a caller-provided batch request."""
     return {
         "type": "object",
-        "description": "Read-only batch analytic pipe-route optimisation. Supply explicit endpoint indices and shared geometric constraints; optional per-route constraints override those values. Lead length defaults to bend radius plus minimum straight under a 90-degree tangent rule. Only candidates with 90-degree bends are retained; each route's top five candidates are combined using a beam of at most 64 states, first minimizing input-polyline contacts. This is not clash, net-clearance, or engineering validation.",
+        "description": "Read-only batch analytic pipe-route optimisation. Supply explicit endpoint indices and shared geometric constraints; optional per-route constraints override those values. Optional head/tail direction senses restrict start-to-end travel tangents relative to native PDIR; omission searches both senses without inferring an equipment connection side. An endpoint-to-endpoint straight is checked without artificial lead points, so short straight connections need only satisfy minimum straight and endpoint tangent constraints. Other candidates use lead length, defaulting to bend radius plus minimum straight under a 90-degree tangent rule. Only candidates with 90-degree bends are retained; all feasible candidates from the bounded route search (at most 32 per route) are combined using a beam of at most 64 states, first minimizing input-polyline contacts. The top five single-route candidates are returned as previews; global selection can be outside those previews and includes its single_route_rank. This is not clash, net-clearance, or engineering validation.",
         "properties": {
             "routes": {"type": "array", "minItems": 1, "maxItems": MAX_BATCH_ROUTES, "items": {
                 "type": "object", "additionalProperties": False,
@@ -418,6 +462,10 @@ def batch_route_schema() -> dict[str, Any]:
                     "route_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$"},
                     "head_endpoint_index": {"type": "integer", "minimum": 0, "maximum": 15},
                     "tail_endpoint_index": {"type": "integer", "minimum": 0, "maximum": 15},
+                    "head_direction_sense": {"type": "integer", "enum": [-1, 1],
+                        "description": "Optional start-to-end departure tangent at the head: 1 along native head PDIR, -1 opposed. Omission searches both; no opposite-sense fallback when supplied."},
+                    "tail_direction_sense": {"type": "integer", "enum": [-1, 1],
+                        "description": "Optional start-to-end arrival tangent at the tail: 1 along native tail PDIR, -1 opposed. Omission searches both; this describes travel into the tail, not its outward nozzle direction. No opposite-sense fallback when supplied."},
                     "lead_length_mm": {"type": "number", "exclusiveMinimum": 0, "maximum": 1_000_000},
                     "bend_radius_mm": {"type": "number", "exclusiveMinimum": 0, "maximum": 1_000_000},
                     "minimum_straight_mm": {"type": "number", "minimum": 0, "maximum": 1_000_000},
