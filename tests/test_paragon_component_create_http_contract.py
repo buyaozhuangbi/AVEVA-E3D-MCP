@@ -4,7 +4,7 @@ The production handler setup, health predicates, selected routes, complete
 fallback/catch chain and JSON helper closure are compiled with the production
 managed request/interface. Only the HTTP carrier and native context are fakes.
 """
-from catalog_compatibility import CURRENT_MOCK_TOOL_COUNT, MODELING_TEAM_TOOLS, E3D_IDENTITY_TOOLS
+from catalog_compatibility import CURRENT_MOCK_TOOL_COUNT, MODELING_TEAM_TOOLS, E3D_IDENTITY_TOOLS, PIPING_CONNECTION_TOOLS
 from pathlib import Path
 import hashlib
 import json
@@ -33,7 +33,7 @@ ROUTES = (
 # Captured before component-create registration, from all 120 public tool
 # definitions (including their descriptions and complete input schemas).
 OLD_CATALOG_SHA256 = "e1dc7b91adb05e6a233509209734992b3939eca7c5456e6822cfdc3723841377"
-NEW_TOOLS = {"e3d_paragon_component_create", "e3d_paragon_component_create_status", "e3d_piping_route_create", "e3d_piping_route_verify", "e3d_piping_batch_route_plan", *MODELING_TEAM_TOOLS, *E3D_IDENTITY_TOOLS}
+NEW_TOOLS = {"e3d_paragon_component_create", "e3d_paragon_component_create_status", "e3d_piping_route_create", "e3d_piping_route_verify", "e3d_piping_batch_route_plan", *MODELING_TEAM_TOOLS, *E3D_IDENTITY_TOOLS, *PIPING_CONNECTION_TOOLS}
 
 
 def _selected_handler(adapter: str) -> str:
@@ -130,7 +130,7 @@ class ParagonComponentCreateHttpContractTests(unittest.TestCase):
         self.assertEqual(len(current), CURRENT_MOCK_TOOL_COUNT)
         baseline = json.loads((ROOT / "tests/fixtures/paragon_standard_generation_catalog119.json").read_bytes())
         predecessors = {row["name"]: row for row in baseline["tools"]
-                        if row["name"] in OPTIONAL_MODELING_FIELDS | OPTIONAL_IDENTITY_FIELDS}
+                        if row["name"] in set(OPTIONAL_MODELING_FIELDS) | set(OPTIONAL_IDENTITY_FIELDS) | {"e3d_piping_connectivity_snapshot"}}
         for name, definition in predecessors.items():
             self.assertEqual(by_name[name], with_modeling_additions(definition))
         previous = [predecessors.get(tool["name"], tool) for tool in previous]

@@ -63,6 +63,9 @@ class ConnectionPointsNativeContractTests(unittest.TestCase):
             "ConnectionPcrefEncodingStatus",
             "ConnectionPcrefResolutionComplete",
             "ConnectionImplicitTubeExpression",
+            "ConnectionReadBore",
+            "ConnectionUnits",
+            "ConnectionUnavailable",
             "ConnectionUnitMetadataMatches",
             "ConnectionUnitFactorsMatch",
             "ConnectionBoreIsPositive",
@@ -73,15 +76,21 @@ class ConnectionPointsNativeContractTests(unittest.TestCase):
             "ConnectionComparePairReferences",
             "ConnectionPairReferenceStatus",
         )]
+        context = (BRIDGE / "E3d21Context.cs").read_text(encoding="utf-8-sig")
+        methods += [extract(context, name) for name in ("NativeRead", "ThrowIfNativeFaulted")]
+        editing = (BRIDGE / "E3d21ModelEditing.cs").read_text(encoding="utf-8-sig")
+        methods.append(extract(editing, "ModelFinite"))
         harness = (ROOT / "tests" / "e3d21" / "ConnectionPointsHarness.cs").read_text(encoding="utf-8")
         harness = harness.replace("// PRODUCTION_METHODS", "\n\n".join(methods))
         with tempfile.TemporaryDirectory(prefix="connection-points-") as temporary:
             output = Path(temporary)
             (output / "Harness.cs").write_text(harness, encoding="utf-8")
+            shutil.copyfile(BRIDGE / "NativeDatabaseFaultState.cs", output / "NativeDatabaseFaultState.cs")
             (output / "Offline.csproj").write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
                 '<TargetFramework>net48</TargetFramework><OutputType>Exe</OutputType>'
-                '<LangVersion>latest</LangVersion></PropertyGroup></Project>', encoding="utf-8")
+                '<LangVersion>latest</LangVersion></PropertyGroup><ItemGroup>'
+                '<Reference Include="System.Web.Extensions" /></ItemGroup></Project>', encoding="utf-8")
             built = subprocess.run(["dotnet", "build", "Offline.csproj", "-c", "Release", "--nologo"],
                                    cwd=output, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
@@ -89,6 +98,20 @@ class ConnectionPointsNativeContractTests(unittest.TestCase):
                                  cwd=output, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
             self.assertIn("Connection point production checks passed:", ran.stdout)
+            self.assertIn("Connection point bore native fault matrix:", ran.stdout)
+            from aveva_e3d_mcp.piping_connectivity_snapshot import _branch_bore
+            receipts = [json.loads(line.removeprefix("Connection bore receipt: "))
+                        for line in ran.stdout.splitlines() if line.startswith("Connection bore receipt: ")]
+            self.assertEqual({row["case"] for row in receipts}, {"complete", "converted_dimension", "converted_units"})
+            for row in receipts:
+                # Exercise the same strict typed bore gate used by the connector
+                # with JSON from the unmodified production SDK reader.
+                observed = _branch_bore(row["bore"], "PPBO")
+                if row["case"] == "complete":
+                    self.assertAlmostEqual(observed, 101.6)
+                else:
+                    self.assertIsNone(observed, row["case"])
+            print(ran.stdout.strip())
 
     def test_partial_native_diagnostic_is_preserved_without_marking_call_failed(self) -> None:
         payload = {

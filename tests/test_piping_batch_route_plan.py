@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from aveva_e3d_mcp.bridge import BridgeClient
+from aveva_e3d_mcp.bridge import BridgeClient, BridgeError
 from aveva_e3d_mcp.config import Settings
 from aveva_e3d_mcp.piping_batch_route_plan import TOOL, piping_batch_route_plan, register_piping_batch_route_plan
 from aveva_e3d_mcp.piping_native_route import _parameters
@@ -287,3 +287,80 @@ def test_registered_schema_accepts_batch_route_input():
     assert tool["annotations"]["readOnlyHint"] is True
     assert _schema_matches(ARGS, tool["inputSchema"]) is True
     assert tool["inputSchema"]["additionalProperties"] is False
+
+
+def test_explicit_obstacle_constraints_reach_optimizer_and_keep_native_reads_grouped():
+    args = {**deepcopy(ARGS), "obstacles_world_mm": [
+        {"min": [400, -100, -100], "max": [600, 1100, 100]}], "clearance_mm": 25}
+    result, calls = run(args)
+    assert result["complete"] is True and result["optimization_complete"] is True
+    assert len(calls) == 2
+    vertices = result["optimization"]["routes"][0]["selected"]["centerline"]["vertices_world_mm"]
+    # Any route crossing the slab's x span must pass outside its expanded y/z extent.
+    assert any(abs(point[2]) > 125 or point[1] < -125 or point[1] > 1125 for point in vertices)
+    assert result["read_only"] is True
+    assert result["optimization"]["routes"][0]["native_route_create_geometry"]["model_write_authorized"] is False
+
+
+@pytest.mark.parametrize("optional", [
+    {"obstacles_world_mm": None},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [0, 1, 1]}]},
+    {"obstacles_world_mm": [{"min": [False, 0, 0], "max": [1, 1, 1]}]},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, float("inf")]}]},
+    {"clearance_mm": 10},
+    {"obstacles_world_mm": [], "clearance_mm": 10},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, 1]}], "clearance_mm": True},
+])
+def test_invalid_obstacle_request_fails_before_reading_native_endpoints(optional):
+    with patch("aveva_e3d_mcp.piping_batch_route_plan.context_snapshot") as read:
+        with pytest.raises(ValueError):
+            piping_batch_route_plan(BridgeClient(SETTINGS), {**deepcopy(ARGS), **optional})
+    read.assert_not_called()
+
+
+def test_registered_schema_accepts_optional_obstacle_boxes_without_requiring_them():
+    server = McpServer("batch-obstacles-test", "0")
+    register_piping_batch_route_plan(server, BridgeClient(SETTINGS))
+    schema = server._dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"][0]["inputSchema"]
+    assert _schema_matches(ARGS, schema)
+    assert _schema_matches({**ARGS, "obstacles_world_mm": [
+        {"min": [100, 100, 100], "max": [200, 200, 200]}], "clearance_mm": 25}, schema)
+    assert not _schema_matches({**ARGS, "obstacles_world_mm": [
+        {"min": [100, 100, 100], "max": [200, 200, 200], "pml": "bad"}]}, schema)
+    assert not _schema_matches({**ARGS, "clearance_mm": 25}, schema)
+    assert not _schema_matches({**ARGS, "obstacles_world_mm": [], "clearance_mm": 25}, schema)
+
+
+@pytest.mark.parametrize("as_exception", [False, True])
+def test_native_fault_stops_remaining_endpoints_context_reads_and_optimization(as_exception):
+    fault = {"ok": False, "version": "E3D21", "result": {
+        "success": False, "native_database_fault": {"has_fault": True}}}
+    with patch("aveva_e3d_mcp.piping_batch_route_plan.context_snapshot", return_value=context()) as contexts, \
+         patch.object(BridgeClient, "connection_points",
+             side_effect=BridgeError("fault", diagnostics=fault) if as_exception else None,
+             return_value=fault) as points:
+        result = piping_batch_route_plan(BridgeClient(SETTINGS), deepcopy(ARGS))["result"]
+    assert result["status"] == "native_fault_stopped"
+    assert result["complete"] is False and result["optimization"] is None
+    assert result["native_fault_stopped"] is True
+    contexts.assert_called_once()
+    points.assert_called_once()
+
+
+def test_nozzle_connection_handoff_requires_native_p1_and_matching_head_tail_senses():
+    args = deepcopy(ARGS)
+    args["endpoints"][1]["point_number"] = 1
+    args["routes"][0].update(head_direction_sense=1, tail_direction_sense=-1)
+    result, _ = run(args)
+    draft = result["optimization"]["routes"][0]["native_route_create_geometry"]
+    handoff = draft["nozzle_connect_handoff"]
+    assert handoff["status"] == "requires_created_branch_and_fresh_connect_preview"
+    assert handoff["connection_verified"] is False
+    assert handoff["link_templates"] == [
+        {"branch_end": "head", "nozzle_refno": "=1/10"},
+        {"branch_end": "tail", "nozzle_refno": "=1/20"}]
+    assert all("branch_refno" not in row for row in handoff["link_templates"])
+    unsupported, _ = run()
+    handoff = unsupported["optimization"]["routes"][0]["native_route_create_geometry"]["nozzle_connect_handoff"]
+    assert handoff["status"] == "selected_geometry_not_supported_by_nozzle_connector"
+    assert "link_templates" not in handoff

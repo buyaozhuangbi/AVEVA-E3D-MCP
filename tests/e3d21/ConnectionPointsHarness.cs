@@ -2,12 +2,67 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Web.Script.Serialization;
+using Aveva.Core.Database;
 
 namespace E3d21AiBridge
 {
     public sealed partial class E3d21Context
     {
+        [ThreadStatic] private static NativeDatabaseFaultState currentNativeFaultState;
+        [ThreadStatic] private static long permittedNativeFaultGeneration;
+        internal static void ResetBoreFault() { currentNativeFaultState = new NativeDatabaseFaultState(); permittedNativeFaultGeneration = 0; }
+        internal static void ObserveBoreFault() { currentNativeFaultState.Observe("Unhandled Database error 538 from PPBO_test", "test"); }
         // PRODUCTION_METHODS
+
+        private static Dictionary<string, object> ReadBore()
+        {
+            return ConnectionReadBore(new DbElement(), BoreState.Qualifier);
+        }
+
+        public static void RunBoreProductionChecks(Action<bool, string> check)
+        {
+            BoreState.Reset();
+            var bore = ReadBore();
+            check(Equals(bore["available"], true) && bore["error"] == null, "actual PPBO producer succeeds");
+            check(Equals(bore["attribute"], "PPBO") && Equals(bore["unit"], "mm") && Math.Abs((double)bore["value_mm"] - 101.6) < 1e-9,
+                "qualified native inch PPBO converts to millimetres");
+            var original = (Dictionary<string, object>)bore["dimension"];
+            var converted = (Dictionary<string, object>)bore["converted_dimension"];
+            check(Equals(original["standard_dimension"], "BORE") && Equals(converted["standard_dimension"], "BORE"),
+                "actual PPBO receipt retains original and converted BORE dimensions");
+            check(Equals(original["name"], "NativeBORE1") && Equals(converted["name"], "NativeBORE2"),
+                "converted dimension metadata is independently read from the SDK");
+            var validation = (Dictionary<string, object>)bore["conversion_validation"];
+            check(Equals(validation["dimension_matches"], true) && Equals(validation["unit_name_short_name_and_factor_match"], true),
+                "actual PPBO receipt carries dimension and explicit-unit validation");
+            check(BoreState.QualifiedCalls == 2, "raw and typed native PPBO reads keep exact caller qualifier");
+            Console.WriteLine("Connection bore receipt: " + new JavaScriptSerializer().Serialize(
+                new Dictionary<string, object> { ["case"] = "complete", ["bore"] = bore }));
+            int reads = BoreState.NativeCalls;
+            foreach (string mode in new[] { "dimension", "unset_dimension", "converted_dimension", "converted_unset", "converted_units", "null_conversion", "nonfinite" })
+            {
+                BoreState.Reset(); BoreState.Mode = mode;
+                var partial = ReadBore();
+                check(Equals(partial["available"], false) && partial["error"] is string && partial["unit"] == null,
+                    mode + " cannot claim a verified mm bore");
+                if (mode == "converted_dimension")
+                    check(Equals(((Dictionary<string, object>)partial["converted_dimension"])["standard_dimension"], "DIST"),
+                        "mismatched converted dimension is retained as actual native evidence");
+                if (mode == "converted_dimension" || mode == "converted_units")
+                    Console.WriteLine("Connection bore receipt: " + new JavaScriptSerializer().Serialize(
+                        new Dictionary<string, object> { ["case"] = mode, ["bore"] = partial }));
+            }
+            foreach (bool throwAlongsideFault in new[] { false, true })
+                for (int at = 1; at <= reads; at++)
+                {
+                    BoreState.Reset(); BoreState.FaultAt = at; BoreState.ThrowOnFault = throwAlongsideFault;
+                    bool stopped = false;
+                    try { ReadBore(); } catch (NativeDatabaseFaultException) { stopped = true; }
+                    check(stopped && BoreState.NativeCalls == at, "actual PPBO native fault stops at read " + at);
+                }
+            Console.WriteLine("Connection point bore native fault matrix: " + reads * 2);
+        }
 
         public static void RunConnectionPointChecks(Action<bool, string> check)
         {
@@ -177,8 +232,98 @@ namespace E3d21AiBridge
         private static int Main()
         {
             E3d21Context.RunConnectionPointChecks(Check);
+            E3d21Context.RunBoreProductionChecks(Check);
             Console.WriteLine("Connection point production checks passed: " + checks);
             return 0;
+        }
+    }
+}
+
+internal static class BoreState
+{
+    internal static int NativeCalls, FaultAt, QualifiedCalls, DimensionNames;
+    internal static bool ThrowOnFault;
+    internal static string Mode;
+    internal static DbQualifier Qualifier;
+    internal static void Reset()
+    {
+        E3d21AiBridge.E3d21Context.ResetBoreFault(); NativeCalls = FaultAt = QualifiedCalls = DimensionNames = 0;
+        ThrowOnFault = false; Mode = null; Qualifier = new DbQualifier();
+    }
+    internal static void Call(string label)
+    {
+        NativeCalls++;
+        if (NativeCalls == FaultAt)
+        {
+            E3d21AiBridge.E3d21Context.ObserveBoreFault();
+            if (ThrowOnFault) throw new InvalidOperationException("SDK failure alongside native PPBO fault");
+        }
+    }
+    internal static void Qualified(DbQualifier qualifier)
+    {
+        QualifiedCalls++;
+        if (!ReferenceEquals(qualifier, Qualifier)) throw new InvalidOperationException("PPBO qualifier changed");
+    }
+}
+
+namespace Aveva.Core.Database
+{
+    internal enum DbDimension { BORE, DIST }
+    internal sealed class DbAttribute { }
+    internal static class DbAttributeInstance { internal static readonly DbAttribute PPBO = new DbAttribute(); }
+    internal sealed class DbQualifier { }
+    internal sealed class DbElement
+    {
+        internal string GetAsString(DbAttribute attribute, DbQualifier qualifier)
+        { BoreState.Call("raw.PPBO"); BoreState.Qualified(qualifier); return "4 inch"; }
+        internal DbDouble GetDbDouble(DbAttribute attribute, DbQualifier qualifier)
+        {
+            BoreState.Call("typed.PPBO"); BoreState.Qualified(qualifier);
+            var dimension = new DbDoubleDimension(BoreState.Mode == "dimension" ? DbDimension.DIST : DbDimension.BORE,
+                                                  BoreState.Mode != "unset_dimension");
+            return new DbDouble(dimension, new DbDoubleUnits(dimension, "in", 25.4), 4.0);
+        }
+    }
+    internal sealed class DbDoubleDimension
+    {
+        private readonly DbDimension standard; private readonly bool set;
+        internal DbDoubleDimension(DbDimension standard, bool set) { this.standard = standard; this.set = set; }
+        internal bool Set { get { BoreState.Call("dimension.Set"); return set; } }
+        internal DbDimension StandardDimension { get { BoreState.Call("dimension.StandardDimension"); return standard; } }
+        internal string Name { get { BoreState.Call("dimension.Name"); return "NativeBORE" + (++BoreState.DimensionNames); } }
+        internal DbDoubleUnits DatabaseUnits { get { BoreState.Call("dimension.DatabaseUnits"); return new DbDoubleUnits(this, "mm", 1); } }
+    }
+    internal sealed class DbDoubleUnits
+    {
+        private readonly DbDoubleDimension dimension; private readonly string name; private readonly double factor;
+        internal DbDoubleUnits(DbDoubleDimension dimension, string name, double factor)
+        { this.dimension = dimension; this.name = name; this.factor = factor; }
+        internal bool Set { get { BoreState.Call("units.Set"); return true; } }
+        internal DbDoubleDimension Dimension { get { BoreState.Call("units.Dimension"); return dimension; } }
+        internal string Name { get { BoreState.Call("units.Name"); return name; } }
+        internal string ShortName { get { BoreState.Call("units.ShortName"); return name; } }
+        internal string Description { get { BoreState.Call("units.Description"); return name; } }
+        internal double Factor { get { BoreState.Call("units.Factor"); return factor; } }
+        internal static DbDoubleUnits GetUnits(string name, DbDoubleDimension dimension)
+        { BoreState.Call("units.GetUnits"); return new DbDoubleUnits(dimension, name, 1); }
+    }
+    internal sealed class DbDouble
+    {
+        private readonly DbDoubleDimension dimension; private readonly DbDoubleUnits units; private readonly double value;
+        internal DbDouble(DbDoubleDimension dimension, DbDoubleUnits units, double value)
+        { this.dimension = dimension; this.units = units; this.value = value; }
+        internal DbDoubleDimension Dimension { get { BoreState.Call("number.Dimension"); return dimension; } }
+        internal DbDoubleUnits Units { get { BoreState.Call("number.Units"); return units; } }
+        internal double Value { get { BoreState.Call("number.Value"); return value; } }
+        internal double DatabaseValue { get { BoreState.Call("number.DatabaseValue"); return value * 25.4; } }
+        internal DbDouble ConvertUnits(DbDoubleUnits requested)
+        {
+            BoreState.Call("number.ConvertUnits");
+            if (BoreState.Mode == "null_conversion") return null;
+            var convertedDimension = BoreState.Mode == "converted_dimension" ? new DbDoubleDimension(DbDimension.DIST, true)
+                : BoreState.Mode == "converted_unset" ? new DbDoubleDimension(DbDimension.BORE, false) : dimension;
+            var convertedUnits = BoreState.Mode == "converted_units" ? new DbDoubleUnits(dimension, "in", 25.4) : requested;
+            return new DbDouble(convertedDimension, convertedUnits, BoreState.Mode == "nonfinite" ? Double.NaN : value * 25.4);
         }
     }
 }

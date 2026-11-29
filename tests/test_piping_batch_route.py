@@ -6,13 +6,16 @@ from unittest.mock import patch
 import pytest
 
 from aveva_e3d_mcp.piping_batch_route import (
+    MAX_OBSTACLE_CANDIDATES_PER_ROUTE,
     batch_route_schema,
     optimize_batch_routes,
     validate_batch_routes,
     _batch_polyline_alerts,
     _choose_global_candidates,
     _polyline_pair_alerts,
+    _segment_box_contact,
 )
+from aveva_e3d_mcp.protocol import _schema_matches
 
 
 BASE = {
@@ -474,3 +477,157 @@ def test_schema_keeps_batch_constraints_explicit_and_lead_optional():
         assert route_schema["properties"][field]["enum"] == [-1, 1]
     assert "departure tangent" in route_schema["properties"]["head_direction_sense"]["description"]
     assert "arrival tangent" in route_schema["properties"]["tail_direction_sense"]["description"]
+
+
+OBSTACLE = {"min": [400, -50, -50], "max": [600, 50, 50]}
+
+
+def obstacle_request():
+    raw = deepcopy(BASE)
+    raw.update(obstacles_world_mm=[deepcopy(OBSTACLE)], clearance_mm=20)
+    raw["routes"][0].update(head_direction_sense=1, tail_direction_sense=1)
+    return raw
+
+
+def straight_endpoints():
+    return [endpoint([0, 0, 0], [1, 0, 0], "=1/10"), endpoint([1000, 0, 0], [1, 0, 0], "=1/11")]
+
+
+def test_optional_empty_obstacle_list_preserves_legacy_results_and_required_fields():
+    assert optimize_batch_routes(BASE, good_endpoints()) == optimize_batch_routes({**BASE, "obstacles_world_mm": []}, good_endpoints())
+    normalized = validate_batch_routes(BASE, 2)
+    assert "obstacles_world_mm" not in normalized and "clearance_mm" not in normalized
+    schema = batch_route_schema()
+    assert "obstacles_world_mm" not in schema["required"] and "clearance_mm" not in schema["required"]
+    assert _schema_matches(obstacle_request(), schema)
+    assert not _schema_matches({**BASE, "clearance_mm": 0}, schema)
+    assert not _schema_matches({**BASE, "obstacles_world_mm": [], "clearance_mm": 0}, schema)
+    raw = obstacle_request()
+    del raw["clearance_mm"]
+    assert validate_batch_routes(raw, 2)["clearance_mm"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"obstacles_world_mm": None}, {"obstacles_world_mm": {}},
+    {"obstacles_world_mm": [OBSTACLE] * 17},
+    {"obstacles_world_mm": [{"min": [0, 0, 0]}]},
+    {"obstacles_world_mm": [{**OBSTACLE, "extra": True}]},
+    {"obstacles_world_mm": [{"min": [0, 0], "max": [1, 1, 1]}]},
+    {"obstacles_world_mm": [{"min": [0, 0, False], "max": [1, 1, 1]}]},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, float("nan")]}]},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, float("inf")]}]},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, 10 ** 400]}]},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, 0]}]},
+    {"obstacles_world_mm": [{"min": [2, 0, 0], "max": [1, 1, 1]}]},
+    {"clearance_mm": -1}, {"clearance_mm": True}, {"clearance_mm": 1000001},
+    {"clearance_mm": float("nan")}, {"clearance_mm": 10 ** 400},
+    {"obstacles_world_mm": [{"min": [1e9 - 1, 0, 0], "max": [1e9, 1, 1]}], "clearance_mm": 1},
+])
+def test_obstacle_inputs_are_strictly_bounded_and_rejected_before_geometry_work(change):
+    raw = obstacle_request()
+    raw.update(change)
+    with patch("aveva_e3d_mcp.piping_batch_route.plan_centerline") as calculate:
+        with pytest.raises(ValueError):
+            optimize_batch_routes(raw, straight_endpoints())
+    calculate.assert_not_called()
+
+
+def test_obstacle_detour_replaces_intersecting_straight_and_all_retained_paths_clear_expanded_boxes():
+    raw = obstacle_request()
+    original = deepcopy(raw)
+    result = optimize_batch_routes(raw, straight_endpoints())
+    route = result["routes"][0]
+    assert route["status"] == "computed"
+    assert route["selected"]["candidate_id"].startswith("obstacle_envelope_")
+    assert route["selected"]["obstacle_check"]["status"] == "input_polyline_clear"
+    assert route["selected"]["centerline"]["geometric_fit"] is True
+    assert route["selected"]["centerline"]["options"]["start_direction_sense"] == 1
+    assert route["selected"]["centerline"]["options"]["end_direction_sense"] == 1
+    assert route["obstacle_check"]["blocked_geometrically_fitting_candidate_count"] > 0
+    assert route["rejected_diagnostics"]["supplied_obstacle_polyline_contact"] > 0
+    assert result["supplied_obstacle_filter"]["obstacles_world_mm"] == raw["obstacles_world_mm"]
+    assert result["supplied_obstacle_filter"]["expanded_obstacles_world_mm"] == [{"min": [380, -70, -70], "max": [620, 70, 70]}]
+    assert route["obstacle_check"]["clearance_mm"] == 20
+    assert route["obstacle_check"]["checked_geometry"] == "input_polyline_segments_only"
+    assert result["supplied_obstacle_filter"]["candidate_count"] == route["candidate_count"]
+    assert result["supplied_obstacle_filter"]["checked"] is True
+    boxes = result["supplied_obstacle_filter"]["expanded_obstacles_world_mm"]
+    for candidate in [*route["candidate_previews"], route["selected"]]:
+        vertices = candidate["centerline"]["vertices_world_mm"]
+        assert all(not _segment_box_contact(a, b, box) for a, b in zip(vertices, vertices[1:]) for box in boxes)
+        assert all(abs(bend["turn_degrees"] - 90) <= 1e-6 for bend in candidate["centerline"]["bend_candidates"])
+        assert candidate["obstacle_check"]["filleted_arcs_checked"] is False
+        assert candidate["obstacle_check"]["pipe_outside_diameter_checked"] is False
+    assert raw == original
+    assert result == optimize_batch_routes(raw, straight_endpoints())
+    json.dumps(result, allow_nan=False)
+
+
+def test_obstacle_including_an_endpoint_reports_blocked_instead_of_using_an_unsafe_fallback():
+    raw = obstacle_request()
+    raw["obstacles_world_mm"] = [{"min": [-10, -10, -10], "max": [10, 10, 10]}]
+    route = optimize_batch_routes(raw, straight_endpoints())["routes"][0]
+    assert route["status"] == "obstacle_blocked"
+    assert route["obstacle_check"]["status"] == "obstacle_blocked"
+    assert route["selected"] is None
+    assert route["obstacle_check"]["blocked_geometrically_fitting_candidate_count"] > 0
+
+
+def test_clearance_padding_blocks_a_previous_straight_and_detours_avoid_every_supplied_box():
+    raw = obstacle_request()
+    raw["obstacles_world_mm"] = [{"min": [400, 50, -50], "max": [600, 100, 50]},
+                                 {"min": [400, -500, -100], "max": [600, -100, 100]}]
+    raw["clearance_mm"] = 0
+    unpadded = optimize_batch_routes(raw, straight_endpoints())["routes"][0]
+    assert unpadded["selected"]["score"]["bend_count"] == 0
+    assert unpadded["selected"]["score"]["centerline_length_mm"] == 1000
+    raw["clearance_mm"] = 50
+    result = optimize_batch_routes(raw, straight_endpoints())
+    route = result["routes"][0]
+    assert route["selected"]["candidate_id"].startswith("obstacle_envelope_")
+    assert route["selected"]["score"]["centerline_length_mm"] > unpadded["selected"]["score"]["centerline_length_mm"]
+    vertices = route["selected"]["centerline"]["vertices_world_mm"]
+    assert all(not _segment_box_contact(a, b, box) for a, b in zip(vertices, vertices[1:])
+               for box in result["supplied_obstacle_filter"]["expanded_obstacles_world_mm"])
+
+
+def test_direction_or_geometry_failures_are_distinct_from_obstacle_blocked():
+    raw = obstacle_request()
+    groups = [endpoint([0, 0, 0], [2 ** -0.5, 2 ** -0.5, 0], "=1/10"),
+              endpoint([1000, 0, 0], [2 ** -0.5, 2 ** -0.5, 0], "=1/11")]
+    route = optimize_batch_routes(raw, groups)["routes"][0]
+    assert route["status"] == "no_geometrically_fitting_candidate"
+    assert route["obstacle_check"]["status"] == "no_geometrically_fitting_candidate"
+    assert route["obstacle_check"]["blocked_geometrically_fitting_candidate_count"] == 0
+
+
+@pytest.mark.parametrize("start,end,expected", [
+    ([-1, 0.5, 0.5], [2, 0.5, 0.5], True),
+    ([-1, 0, 0], [0, 0, 0], True),
+    ([-1, 0, 0], [2, 0, 0], True),
+    ([-1, -1, 0], [2, -1, 0], False),
+    ([-1, 0.5, 0], [0.5, 2, 0], False),
+    ([0.5, 0.5, 0.5], [0.5, 0.5, 0.5], True),
+])
+def test_segment_box_filter_checks_actual_segments_and_includes_boundary_contacts(start, end, expected):
+    assert _segment_box_contact(start, end, {"min": [0, 0, 0], "max": [1, 1, 1]}) is expected
+
+
+def test_segment_box_filter_handles_thin_boxes_and_roundoff_near_world_coordinate_limit():
+    origin = 1e9 - 1000
+    box = {"min": [origin, -1e-7, -1e-7], "max": [origin + 1e-7, 1e-7, 1e-7]}
+    assert _segment_box_contact([origin - 10, 0, 0], [origin + 10, 0, 0], box)
+    # A small representational gap is treated as contact; a larger gap clears.
+    assert _segment_box_contact([origin - 10, 1e-6, 0], [origin + 10, 1e-6, 0], box)
+    assert not _segment_box_contact([origin - 10, 1e-4, 0], [origin + 10, 1e-4, 0], box)
+
+
+def test_obstacle_search_stays_bounded_even_with_maximum_boxes_and_both_direction_senses():
+    raw = obstacle_request()
+    raw["routes"][0].pop("head_direction_sense")
+    raw["routes"][0].pop("tail_direction_sense")
+    raw["obstacles_world_mm"] = [{"min": [400, -50, -50], "max": [600, 50, 50]} for _ in range(16)]
+    result = optimize_batch_routes(raw, straight_endpoints())
+    assert result["routes"][0]["candidate_count"] <= MAX_OBSTACLE_CANDIDATES_PER_ROUTE
+    assert result["optimization"]["combination_search"]["candidate_pool_limit_per_route"] == MAX_OBSTACLE_CANDIDATES_PER_ROUTE
+    assert len(result["routes"][0]["candidate_previews"]) <= 5

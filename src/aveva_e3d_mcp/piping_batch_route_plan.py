@@ -7,7 +7,8 @@ from typing import Any
 
 from .bridge import BridgeClient, BridgeError, element_access_refnos
 from .context_snapshot import context_snapshot
-from .piping_batch_route import MAX_CANDIDATES_PER_ROUTE, optimize_batch_routes, batch_route_schema, validate_batch_routes
+from .piping_batch_route import MAX_CANDIDATES_PER_ROUTE, MAX_OBSTACLE_CANDIDATES_PER_ROUTE, optimize_batch_routes, batch_route_schema, validate_batch_routes
+from .piping_connectivity_snapshot import _native_fault, _stop_native_fault
 from .piping_route_plan import _context_agreement, _endpoints, _identity, _response_ok, _source_binding
 from .protocol import McpServer
 
@@ -88,10 +89,29 @@ def _create_geometry_draft(route: dict[str, Any], endpoints: list[dict[str, Any]
         link_status = "at_least_one_selected_pcref_assigned"
     else:
         link_status = "unknown"
+    nozzle_targets = all(endpoint["expected_type"] == "NOZZ" and endpoint["point_number"] == 1
+                         for endpoint in create_endpoints)
+    nozzle_senses = (create_options["start_direction_sense"] == 1
+                     and create_options["end_direction_sense"] == -1)
+    handoff_possible = native_tolerance and native_angles and nozzle_targets and nozzle_senses
+    nozzle_handoff = {
+        "tool": "e3d_piping_nozzle_connect",
+        "status": ("requires_created_branch_and_fresh_connect_preview" if handoff_possible
+                   else "selected_geometry_not_supported_by_nozzle_connector"),
+        "connection_verified": False,
+        "required_after_creation": ["explicit created BRAN numeric refno in every link", "fresh connect preview and revision"],
+        "scope": "The connector uses native NOZZ P1 and requires BRAN HDIR/TDIR along its PDIR. This draft does not authorize writes.",
+    }
+    if handoff_possible:
+        nozzle_handoff["link_templates"] = [{"branch_end": role, "nozzle_refno": endpoint["refno"]}
+            for role, endpoint in zip(("head", "tail"), create_endpoints)]
+        nozzle_handoff["position_tolerance_mm"] = create_options["position_tolerance_mm"]
+        nozzle_handoff["direction_tolerance_degrees"] = min(create_options["direction_tolerance_degrees"], 1)
     return {
         "status": "geometry_only_requires_fresh_native_preflight" if native_tolerance and native_angles else "not_native_create_compatible",
         "model_write_authorized": False,
         "endpoints": create_endpoints,
+        "nozzle_connect_handoff": nozzle_handoff,
         "link_preflight": {
             "status": link_status,
             "targets": connection_targets,
@@ -117,14 +137,15 @@ def _error(errors: list[dict[str, Any]], stage: str, exc: Any) -> None:
 
 
 def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"endpoints", "routes", "bend_radius_mm", "minimum_straight_mm",
-               "position_tolerance_mm", "direction_tolerance_degrees"}
-    if not isinstance(args, dict) or set(args) != allowed:
+    required = {"endpoints", "routes", "bend_radius_mm", "minimum_straight_mm",
+                "position_tolerance_mm", "direction_tolerance_degrees"}
+    allowed = required | {"obstacles_world_mm", "clearance_mm"}
+    if not isinstance(args, dict) or not required <= set(args) or set(args) - allowed:
         raise ValueError("Batch route planning requires endpoints, routes and explicit geometric constraints")
     endpoints = _endpoints(args.get("endpoints"))
     if not 2 <= len(endpoints) <= MAX_ENDPOINTS:
         raise ValueError(f"endpoints must contain 2 to {MAX_ENDPOINTS} unique typed P-points")
-    batch_request = {key: deepcopy(args[key]) for key in allowed - {"endpoints"}}
+    batch_request = {key: deepcopy(value) for key, value in args.items() if key != "endpoints"}
     validate_batch_routes(batch_request, len(endpoints))
 
     version = bridge._selected_version(None)
@@ -138,7 +159,9 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
         "scope": "Read-only route candidate ranking from explicit native WORLD P-point observations. Selected endpoints include "
                  "PCREF assignment evidence only; it does not establish connection compatibility. success/complete "
                  "describe the bound native reads; optimization_complete separately says whether every requested pair has a ranked route. "
-                 "No model write, endpoint connection, obstacle, clearance or engineering suitability verdict is performed.",
+                 "Optional caller-supplied WORLD AABBs are checked against input polylines with explicit clearance. "
+                 "No model write, endpoint connection, automatic obstacle discovery, filleted-arc/pipe-envelope clearance "
+                 "or engineering suitability verdict is performed.",
     }
     envelope = {"ok": True, "version": version, "result": result}
     if version != "E3D21" or bridge.settings.mode != "bridge":
@@ -172,9 +195,14 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
         try:
             replies[key] = bridge.connection_points(endpoint["refno"], "WORLD",
                 group_requests[key]["point_numbers"], expected_type=endpoint["expected_type"])
+            _stop_native_fault(replies[key])
         except Exception as exc:
             replies[key] = None
             _error(result["read_errors"], "connection_points", exc)
+            if isinstance(exc, BridgeError) and _native_fault(exc.diagnostics):
+                result.update(status="native_fault_stopped", native_fault_stopped=True,
+                              bridge_diagnostics=deepcopy(exc.diagnostics))
+                return envelope
 
     try:
         after = _identity(context_snapshot(bridge, bridge.settings))
@@ -236,12 +264,17 @@ def register_piping_batch_route_plan(server: McpServer, bridge: BridgeClient) ->
         **option_schema["properties"],
     }
     schema = {"type": "object", "properties": properties,
-              "required": ["endpoints", *option_schema["required"]], "additionalProperties": False}
+              "required": ["endpoints", *option_schema["required"]], "additionalProperties": False,
+              "allOf": deepcopy(option_schema.get("allOf", []))}
     server.add_tool(TOOL,
         "Plan multiple pipe head/tail links from one shared endpoint list. Reads each selected native element's "
         "WORLD P-points in grouped E3D21 observations, then computes and ranks direct/axis-order centreline candidates "
         "for every explicitly paired head and tail. The objective and selected geometry are returned per route for "
-        f"immediate review. The beam search combines all feasible candidates from the bounded {MAX_CANDIDATES_PER_ROUTE}-candidate-per-route search, "
+        f"immediate review. The default search evaluates at most {MAX_CANDIDATES_PER_ROUTE} candidates per route; optional "
+        f"caller-supplied obstacles_world_mm raises the limit to {MAX_OBSTACLE_CANDIDATES_PER_ROUTE}, adds bounded "
+        "outer-envelope detours and rejects input polylines touching "
+        "the WORLD boxes expanded by clearance_mm. This is a polyline-only constraint. The beam search combines "
+        "all feasible candidates from the bounded search, "
         "while returning only the top five single-route previews; the global selection reports its local rank. It uses a bounded "
         "64-state search that first minimizes input-polyline contacts across the batch. Optional head_direction_sense and "
         "tail_direction_sense fix each route's departure and arrival tangent relative to native PDIR; omitted senses search both "
@@ -249,7 +282,7 @@ def register_piping_batch_route_plan(server: McpServer, bridge: BridgeClient) ->
         "turns supported by the current fixed ELBO creator. The geometry draft also reports each selected P-point's PCREF "
         "assignment state when available and resolves draft endpoints to their bound native numeric references, without "
         "treating this as proof of connection compatibility. No PIPE/BRAN is created "
-        "and no endpoint is connected. The calculation does not inspect obstacles, pipe diameter "
-        "clearance, catalogue suitability, or engineering rules; ranked geometry is not a safe-route certification. "
+        "and no endpoint is connected. The calculation does not discover model obstacles or inspect filleted arcs, "
+        "pipe diameter clearance, catalogue suitability, or engineering rules; ranked geometry is not a safe-route certification. "
         "Sequential native reads are not an atomic database snapshot.",
         schema, lambda args: piping_batch_route_plan(bridge, args), read_only=True)

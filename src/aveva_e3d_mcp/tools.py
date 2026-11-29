@@ -566,6 +566,8 @@ def create_server(settings: Settings | None = None) -> McpServer:
     register_piping_batch_route_plan(server, bridge)
     from .piping_native_route import register_native_piping_route
     register_native_piping_route(server, bridge)
+    from .piping_nozzle_connect import register_piping_nozzle_connect
+    register_piping_nozzle_connect(server, bridge)
     from .modeling_team import register_modeling_team
     register_modeling_team(server, bridge, settings)
     from .paragon_catalogue import register_paragon_catalogue_manifest
