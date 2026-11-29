@@ -46,3 +46,5 @@
 ## 后续落模
 
 选中路线的 `native_route_create_geometry` 会把端点索引重映射成两端版本，并输出中心线参数，便于后续单条落模请求复用。输入使用 `/NAME` 时，草案 `endpoints` 使用本次绑定的原生数字 REF，`link_preflight.targets.requested_refno` 保留原始输入；无法取得规范数字 REF 时不生成草案。它只是 geometry draft，缺少目标 ZONE、名称、模板 BRAN/ELBO，也没有原生 revision。通过 `e3d_piping_route_create` 预览时，原生创建工具会重新核对端点、规格、模板半径、弯头几何和 TUBI 读回。批量规划不会自动执行这些单条创建，也不会把现有端点连接到新 BRAN；创建后 HREF/TREF 仍保持未连接状态。
+
+需要观察已建 BRAN 的头尾时，可在连接快照中启用[原生头尾观察](piping-branch-endpoints.md)，读取 WORLD 下的 HPOS/TPOS、HDIR/TDIR、毫米口径和类型化 HREF/TREF/PSPEC。它提供独立观察，不把 BRAN 的 PH/PT 当作本批量工具的普通 P-point 索引，也不自动 CONNECT。

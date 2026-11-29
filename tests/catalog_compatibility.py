@@ -126,6 +126,19 @@ PIPING_CENTERLINE_DESCRIPTION = (
     "or verify planned_members, select catalogue parts or execute routing."
 )
 
+BRANCH_ENDPOINT_OPTION_SCHEMA = {
+    "type": "boolean", "default": False,
+    "description": "Opt in to typed WORLD BRAN head/tail and PSPEC reads. True requires branches; read completeness does not establish connectivity or route readiness. Requires the updated native Addin.",
+}
+BRANCH_ENDPOINT_OPTION_REQUIRED = [{
+    "if": {"properties": {"include_branch_endpoints": {"const": True}}, "required": ["include_branch_endpoints"]},
+    "then": {"required": ["branches"], "properties": {"branches": {"minItems": 1}}},
+}]
+BRANCH_ENDPOINT_DESCRIPTION = (
+    "include_branch_endpoints optionally reads typed WORLD head/tail attributes and PSPEC for selected branches; it requires "
+    "the updated native Addin and rebuilding/reloading older Addins. No PH/PT P-point numbers are inferred. "
+)
+
 POST_0_2_1_PARAGON_TOOLS = {
     "e3d_paragon_reference_trace", "e3d_paragon_component_copy", "e3d_paragon_component_copy_status",
     "e3d_paragon_component_parameters_set", "e3d_paragon_component_parameters_status",
@@ -178,6 +191,12 @@ def with_modeling_additions(historical):
         updated["inputSchema"]["properties"]["planned_members"]["minItems"] = 0
         updated["inputSchema"]["anyOf"] = [{"required": ["centerline"]}, {"properties": {"planned_members": {"minItems": 1}}}]
         updated["description"] += PIPING_CENTERLINE_DESCRIPTION
+    if name == "e3d_piping_connectivity_snapshot" and "include_branch_endpoints" not in updated["inputSchema"]["properties"]:
+        updated["inputSchema"]["properties"]["include_branch_endpoints"] = deepcopy(BRANCH_ENDPOINT_OPTION_SCHEMA)
+        updated["inputSchema"]["allOf"] = deepcopy(BRANCH_ENDPOINT_OPTION_REQUIRED)
+        old = "Inspect report, each complete flag, read_errors and truncated; one callback is not a database lock."
+        assert old in updated["description"], name
+        updated["description"] = updated["description"].replace(old, BRANCH_ENDPOINT_DESCRIPTION + old, 1)
     identity = OPTIONAL_IDENTITY_FIELDS.get(name)
     if identity:
         updated["inputSchema"]["properties"]["limit"].update(identity["property_updates"]["limit"])

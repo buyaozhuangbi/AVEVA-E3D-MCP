@@ -15,7 +15,7 @@ from aveva_e3d_mcp.piping_connectivity_snapshot import (
     PATH, connectivity_snapshot_parameters, connectivity_snapshot_report, piping_connectivity_snapshot,
     register_connectivity_snapshot,
 )
-from aveva_e3d_mcp.protocol import McpServer
+from aveva_e3d_mcp.protocol import McpServer, _schema_matches
 
 IDENTITY = {"session_id": "session", "bridge_build": "build", "project": "APS", "mdb": "ALL",
             "current_element": "=1/90", "current_element_type": "EQUI"}
@@ -41,6 +41,34 @@ def endpoint(spec):
                                                "point_number": None, "reference": {"status": "unset"}}}}
 
 
+def branch_endpoint_state():
+    def reference(attribute):
+        return {"attribute": attribute, "available": True, "error": None, "reason": None,
+                "status": "unset", "refno": None, "raw_text": "Nulref"}
+
+    def bore(attribute):
+        units = {"name": "Millimetres", "short_name": "mm", "factor": 1.0, "standard_dimension": "BORE"}
+        dimension = {"name": "Bore", "standard_dimension": "BORE"}
+        return {"attribute": attribute, "available": True, "error": None, "reason": None,
+                "raw_text": "100mm", "value_mm": 100.0, "unit": "mm", "positive": True,
+                "native_value": 100.0, "database_value": 100.0,
+                "native_units": deepcopy(units), "database_units": deepcopy(units), "converted_units": deepcopy(units),
+                "dimension": deepcopy(dimension), "converted_dimension": deepcopy(dimension),
+                "conversion_validation": {"dimension_matches": True, "unit_name_short_name_and_factor_match": True,
+                                          "requested_units": deepcopy(units), "converted_units": deepcopy(units)}}
+
+    endpoints = {}
+    for role, prefix, x in (("head", "H", 0), ("tail", "T", 1000)):
+        endpoints[role] = {"branch_end": role, "read_complete": True, "errors": {},
+            "position": {"attribute": prefix + "POS", "available": True, "error": None, "unit": "mm", "x": x, "y": 0, "z": 0},
+            "direction": {"attribute": prefix + "DIR", "available": True, "error": None, "x": 1, "y": 0, "z": 0},
+            "bore": bore(prefix + "BOR"),
+            "connection_type": {"attribute": prefix + "CON", "available": True, "error": None, "value": "OPEN"},
+            "connection_reference": reference(prefix + "REF")}
+    return {"read_only": True, "read_complete": True, "frame": {"requested": "WORLD", "refno": "=1/0", "type": "WORL", "resolution_method": "target_owner_chain"},
+            "endpoints": endpoints, "specification": reference("PSPEC"), "errors": {}}
+
+
 def sample(args=None):
     request = connectivity_snapshot_parameters(ARGS if args is None else args)
 
@@ -59,6 +87,8 @@ def sample(args=None):
             "returned_count": 2, "member_limit": request["member_limit"], "has_more": False, "truncated": False,
             "member_probe_count": 3, "member_probe_limit": request["member_limit"] + 1,
             "lookahead_probe_count": int(request["member_limit"] == 2), "read_errors": []}))
+        if request.get("include_branch_endpoints") is True:
+            branches[-1]["data"]["endpoint_state"] = branch_endpoint_state()
     pairs = [item("pair", index, wanted, {"endpoints": {"first": endpoint(wanted["first"]), "second": endpoint(wanted["second"])},
              "position_comparison": {"status": "within_tolerance", "distance_mm": 0},
              "direction_relationship": {"relationship": "opposed"}, "pcref_correspondence": {"status": "not_referenced"},
@@ -82,6 +112,204 @@ def sample(args=None):
 
 
 class PipingConnectivitySnapshotTests(unittest.TestCase):
+    def test_branch_endpoints_option_preserves_legacy_request_and_requires_explicit_boolean(self):
+        legacy = connectivity_snapshot_parameters(ARGS)
+        self.assertNotIn("include_branch_endpoints", legacy)
+        self.assertIs(connectivity_snapshot_parameters({**ARGS, "include_branch_endpoints": False})["include_branch_endpoints"], False)
+        bridge = BridgeClient(Settings(mode="bridge", version="E3D21"))
+        with patch.object(bridge, "_request") as request:
+            for invalid in (None, 0, 1, "true", [], {}):
+                with self.subTest(value=invalid), self.assertRaises(ValueError):
+                    piping_connectivity_snapshot(bridge, {**ARGS, "include_branch_endpoints": invalid})
+            with self.assertRaises(ValueError):
+                piping_connectivity_snapshot(bridge, {"starts": [START], "include_branch_endpoints": True})
+        request.assert_not_called()
+
+    def test_branch_endpoints_schema_requires_branches_for_true_but_accepts_explicit_false(self):
+        server = McpServer("branch-endpoints-test", "0")
+        register_connectivity_snapshot(server, BridgeClient(Settings(mode="bridge", version="E3D21")))
+        tool, = server._dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
+        schema = tool["inputSchema"]
+        self.assertEqual(schema["properties"]["include_branch_endpoints"]["type"], "boolean")
+        self.assertTrue(_schema_matches({**ARGS, "include_branch_endpoints": True}, schema))
+        self.assertTrue(_schema_matches({"starts": [START], "include_branch_endpoints": False}, schema))
+        for value in ({"starts": [START], "include_branch_endpoints": True}, {"branches": [], "include_branch_endpoints": True},
+                      {**ARGS, "include_branch_endpoints": 1}, {**ARGS, "include_branch_endpoints": None}):
+            self.assertFalse(_schema_matches(value, schema), value)
+        self.assertIn("updated native Addin", tool["description"])
+
+    def test_branch_endpoints_are_bound_read_only_world_facts_without_p_point_inference(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        native = sample(args); original = deepcopy(native)
+        bridge = BridgeClient(Settings(mode="bridge", version="E3D21", allow_commands=False))
+        with patch.object(bridge, "_request", return_value=native) as request, \
+             patch.object(bridge, "read_attributes") as attrs, patch.object(bridge, "connection_points") as points:
+            result = piping_connectivity_snapshot(bridge, args)["result"]
+        request.assert_called_once_with("POST", PATH, connectivity_snapshot_parameters(args), version="E3D21")
+        attrs.assert_not_called(); points.assert_not_called()
+        self.assertEqual(native, original)
+        state = result["report"]["items"]["branches"][0]["endpoint_state"]
+        self.assertTrue(result["complete"])
+        self.assertTrue(state["available"] and state["complete"] and state["binding"])
+        self.assertEqual(state["endpoints"]["head"]["position_world_mm"], [0.0, 0.0, 0.0])
+        self.assertEqual(state["endpoints"]["tail"]["direction_world"], [1.0, 0.0, 0.0])
+        self.assertEqual(state["endpoints"]["head"]["bore_mm"], 100.0)
+        self.assertNotIn("point_number", state["endpoints"]["head"])
+        self.assertEqual(state["engineering_compatibility"], "not_assessed")
+        self.assertIn("Native BRAN endpoints in WORLD", result["report"]["markdown"])
+        self.assertIn("| BRAN end |", result["report"]["markdown"])
+
+    def test_branch_endpoint_read_coverage_does_not_require_connection_readiness(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        native = sample(args)
+        state = native["result"]["branches"][0]["data"]["endpoint_state"]
+        head, tail = state["endpoints"]["head"], state["endpoints"]["tail"]
+        head["bore"].update(value_mm=0, native_value=0, database_value=0, positive=False, reason="non_positive")
+        head["connection_type"]["value"] = ""
+        tail["connection_reference"].update(status="unresolved", refno="=1/23", raw_text="=1/23")
+        report = connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))
+        summary = report["items"]["branches"][0]["endpoint_state"]
+        self.assertTrue(report["complete"], report)
+        self.assertFalse(summary["endpoints"]["head"]["bore_positive"])
+        self.assertEqual(summary["endpoints"]["head"]["connection_type"], "")
+        self.assertEqual(summary["endpoints"]["tail"]["connection_reference"]["status"], "unresolved")
+        self.assertEqual(summary["specification"]["status"], "unset")
+        self.assertNotIn("ready", summary)
+        self.assertNotIn("compatible", summary)
+
+    def test_branch_endpoint_reference_states_require_native_unset_or_typed_resolved_evidence(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        for target, reference in (("head", {"status": "unset", "refno": None, "raw_text": " =0/0 "}),
+                                  ("tail", {"status": "resolved", "refno": "=1/42", "type": "NOZZ", "name": "/N1", "raw_text": "/N1"})):
+            with self.subTest(target=target):
+                native = sample(args)
+                native["result"]["branches"][0]["data"]["endpoint_state"]["endpoints"][target]["connection_reference"].update(reference)
+                report = connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))
+                self.assertTrue(report["complete"], report)
+                self.assertEqual(report["items"]["branches"][0]["endpoint_state"]["endpoints"][target]["connection_reference"]["status"], reference["status"])
+
+    def test_branch_bore_accepts_native_distance_units_with_bore_dimension_wrappers(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        native = sample(args)
+        for point in native["result"]["branches"][0]["data"]["endpoint_state"]["endpoints"].values():
+            bore = point["bore"]
+            for key in ("native_units", "database_units", "converted_units"):
+                bore[key]["standard_dimension"] = "DIST"
+            for key in ("requested_units", "converted_units"):
+                bore["conversion_validation"][key]["standard_dimension"] = "DIST"
+        self.assertTrue(connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))["complete"])
+
+    def test_aggregated_endpoint_state_errors_suppress_all_bound_report_facts(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        for errors in ({"head.position": ""}, {"specification": "read failed"}, {"frame": ""}, None, [], ""):
+            with self.subTest(errors=errors):
+                native = sample(args)
+                native["result"]["branches"][0]["data"]["endpoint_state"]["errors"] = errors
+                report = connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))
+                state = report["items"]["branches"][0]["endpoint_state"]
+                self.assertFalse(report["complete"])
+                self.assertFalse(state["available"])
+                self.assertIsNone(state["frame"])
+                self.assertEqual(state["specification"]["status"], "unknown")
+                self.assertIsNone(state["endpoints"]["head"]["position_world_mm"])
+                self.assertEqual(state["endpoints"]["tail"]["connection_reference"]["status"], "unknown")
+
+    def test_branch_endpoint_world_requires_same_database_and_owner_chain_resolution(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        for mutation in (lambda frame: frame.update(refno="=2/0"),
+                         lambda frame: frame.pop("resolution_method"),
+                         lambda frame: frame.update(resolution_method="mdb_first_world")):
+            with self.subTest(mutation=mutation):
+                native = sample(args)
+                mutation(native["result"]["branches"][0]["data"]["endpoint_state"]["frame"])
+                report = connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))
+                state = report["items"]["branches"][0]["endpoint_state"]
+                self.assertFalse(report["complete"])
+                self.assertFalse(state["available"] or state["complete"] or state["read_coverage_verified"])
+                self.assertIsNone(state["frame"])
+                for point in state["endpoints"].values():
+                    self.assertFalse(point["complete"])
+                    self.assertIsNone(point["position_world_mm"])
+                    self.assertIsNone(point["direction_world"])
+                    self.assertEqual(point["connection_reference"]["status"], "unknown")
+
+    def test_missing_or_unverified_branch_endpoint_scope_does_not_fall_back_to_text_attributes(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        for value in (None, {}, {"read_only": True, "read_complete": True}):
+            with self.subTest(value=value):
+                native = sample(args)
+                native["result"]["branches"][0]["data"]["endpoint_state"] = value
+                report = connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))
+                state = report["items"]["branches"][0]["endpoint_state"]
+                self.assertFalse(report["complete"])
+                self.assertFalse(state["available"])
+                self.assertEqual(state["endpoints"]["head"]["connection_reference"]["status"], "unknown")
+        legacy = connectivity_snapshot_report(sample(), connectivity_snapshot_parameters(ARGS))
+        self.assertTrue(legacy["complete"])
+        self.assertNotIn("endpoint_state", legacy["items"]["branches"][0])
+        self.assertNotIn("| BRAN end |", legacy["markdown"])
+
+    def test_branch_endpoint_malformed_fields_and_native_errors_cannot_claim_complete(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        changes = [
+            lambda s: s.update(read_complete=False),
+            lambda s: s.update(read_only=False),
+            lambda s: s.update(errors={"specification": ""}),
+            lambda s: s["frame"].update(type="ZONE"),
+            lambda s: s["frame"].update(refno="=01/0"),
+            lambda s: s["frame"].update(refno="=2147483648/0"),
+            lambda s: s["frame"].update(requested="OWNER"),
+            lambda s: s["endpoints"]["head"].update(branch_end="tail"),
+            lambda s: s["endpoints"]["head"].update(errors={"direction": ""}),
+            lambda s: s["endpoints"]["head"].update(read_complete=True, position=None),
+            lambda s: s["endpoints"]["head"]["position"].update(unit="in"),
+            lambda s: s["endpoints"]["head"]["position"].update(x=1e9 + 1),
+            lambda s: s["endpoints"]["head"]["position"].update(x=True),
+            lambda s: s["endpoints"]["head"]["position"].update(error=""),
+            lambda s: s["endpoints"]["head"]["direction"].update(x=2),
+            lambda s: s["endpoints"]["head"]["direction"].update(x=float("nan")),
+            lambda s: s["endpoints"]["head"]["bore"].update(value_mm=float("inf")),
+            lambda s: s["endpoints"]["head"]["bore"].update(positive=False),
+            lambda s: s["endpoints"]["head"]["bore"]["dimension"].update(standard_dimension="DISTANCE"),
+            lambda s: s["endpoints"]["head"]["bore"]["conversion_validation"].update(dimension_matches=False),
+            lambda s: s["endpoints"]["head"]["bore"]["conversion_validation"]["converted_units"].update(factor=25.4),
+            lambda s: s["endpoints"]["head"]["connection_type"].update(attribute="TCON"),
+            lambda s: s["endpoints"]["head"]["connection_reference"].update(raw_text="unset"),
+            lambda s: s["endpoints"]["head"]["connection_reference"].update(refno="=1/4"),
+            lambda s: s["endpoints"]["head"]["connection_reference"].update(status="resolved", refno="=1/4", raw_text="=1/4"),
+            lambda s: s["endpoints"]["head"]["connection_reference"].update(status="unresolved", refno="=01/4", raw_text="=1/4"),
+            lambda s: s["endpoints"]["head"]["connection_reference"].update(status="unresolved", refno="=1/4", raw_text="=1/5"),
+            lambda s: s["endpoints"]["head"]["connection_reference"].update(status=[]),
+            lambda s: s["specification"].update(error=""),
+        ]
+        for index, change in enumerate(changes):
+            with self.subTest(index=index):
+                native = sample(args)
+                change(native["result"]["branches"][0]["data"]["endpoint_state"])
+                report = connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))
+                self.assertFalse(report["complete"], index)
+                self.assertFalse(report["items"]["branches"][0]["endpoint_state"]["complete"], index)
+
+    def test_branch_endpoint_context_and_identity_mismatch_suppress_report_facts(self):
+        args = {"branches": ARGS["branches"], "include_branch_endpoints": True}
+        for scenario in ("batch_context", "item_context", "identity", "native_ref", "request", "index", "kind"):
+            with self.subTest(scenario=scenario):
+                native = sample(args); item = native["result"]["branches"][0]
+                if scenario == "batch_context": native["result"]["context"]["after"]["mdb"] = "OTHER"
+                elif scenario == "item_context": item["context"]["after"]["session_id"] = "OTHER"
+                elif scenario == "identity": item["data"]["element"]["refno"] = "=1/999"
+                elif scenario == "native_ref": item["data"]["element"]["refno"] = "=01/1"
+                elif scenario == "request": item["requested"] = {"refno": "=1/999", "expected_type": "BRAN"}
+                elif scenario == "index": item["index"] = True
+                else: item["kind"] = "pair"
+                report = connectivity_snapshot_report(native, connectivity_snapshot_parameters(args))
+                state = report["items"]["branches"][0]["endpoint_state"]
+                self.assertFalse(report["complete"])
+                self.assertFalse(state["available"])
+                self.assertIsNone(state["endpoints"]["head"]["position_world_mm"])
+                self.assertIsNone(state["endpoints"]["tail"]["bore_mm"])
+                self.assertEqual(state["endpoints"]["head"]["connection_reference"]["status"], "unknown")
+
     def test_opt_in_read_only_schema_has_all_bounds_without_changing_public_catalog(self):
         server = McpServer("connectivity-snapshot-test", "0")
         register_connectivity_snapshot(server, BridgeClient(Settings(mode="bridge", version="E3D21", allow_commands=False)))

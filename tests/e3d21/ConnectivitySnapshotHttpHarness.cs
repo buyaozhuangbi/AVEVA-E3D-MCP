@@ -197,10 +197,14 @@ internal static class ConnectivitySnapshotHttpHarness
             "native boundary receives exact HTTP session and build identity");
         Check(context.Request != null && context.Request.Branches.Count == 1 &&
             context.Request.Branches[0] == "/B" && context.Request.MembersPerBranch == 64 &&
-            context.Request.MaxHops == 8 && context.Request.MaxNodes == 64,
+            context.Request.MaxHops == 8 && context.Request.MaxNodes == 64 && !context.Request.IncludeBranchEndpoints,
             "validated parser defaults and normalized branch are forwarded");
         Check(JToken.DeepEquals(response.Json["result"], JToken.FromObject(partial)),
             "partial, null and unknown native evidence is retained verbatim");
+        var withEndpoints = new SnapshotOnlyContext();
+        response = Run(Snapshot(Valid.Substring(0, Valid.Length - 1) + ",\"include_branch_endpoints\":true}"), withEndpoints);
+        Check(response.StatusCode == 200 && withEndpoints.SnapshotCalls == 1 && withEndpoints.Request.IncludeBranchEndpoints,
+            "explicit branch endpoint read option is forwarded once");
     }
 
     private static void RejectBeforeNative()
@@ -211,6 +215,12 @@ internal static class ConnectivitySnapshotHttpHarness
             "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"branches\":[]}",
             "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\",\"refno\":\"/OTHER\"}]}",
             "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"PIPE\"}]}",
+            "{\"starts\":[{\"refno\":\"=1/2\",\"expected_type\":\"ELBO\",\"point_number\":1}],\"include_branch_endpoints\":true}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":null}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":0}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":1}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":\"true\"}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":true,\"include_branch_endpoints\":false}",
             "{\"starts\":[{\"refno\":\"=1/2\",\"expected_type\":\"ELBO\",\"point_number\":true}]}",
             "{\"branches\":[],\"pairs\":[],\"starts\":[]}"
         })

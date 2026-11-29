@@ -36,7 +36,7 @@ public sealed partial class E3d21Context : IE3d21ConnectivitySnapshotContext
                 {
                     string reference = request.Branches[i];
                     branches.Add(ConnectivityItem("branch", i, new Dictionary<string, object> { ["refno"] = reference, ["expected_type"] = "BRAN" },
-                        () => ConnectivityBranch(reference, request.MembersPerBranch), sessionId, bridgeBuild, before, project, mdb));
+                        () => ConnectivityBranch(reference, request.MembersPerBranch, request.IncludeBranchEndpoints), sessionId, bridgeBuild, before, project, mdb));
                 }
                 for (int i = 0; i < request.Pairs.Count; ++i)
                 {
@@ -122,8 +122,15 @@ public sealed partial class E3d21Context : IE3d21ConnectivitySnapshotContext
                     ["member_budget_scope"] = "member_budget bounds returned direct members; member_probe_budget bounds Member(index) calls, including one extra lookahead per branch and empty/failed probes.",
                     ["max_hops"] = request.MaxHops, ["max_nodes"] = request.MaxNodes,
                     ["trace_node_budget_scope"] = "Endpoint inspections in the one trace, including alias resolutions; branch members and pair endpoints are separate bounded evidence." },
-                ["scope"] = "Explicit BRAN state, explicitly selected P-point pairs, and directed native PCREF links only. No implicit traversal through another P-point of a component, no HREF/TREF endpoint inference, and no geometric edges. Matching boundaries and one UI callback are not a database lock. Read completeness, proximity, reciprocal PCREF and observed cycles do not establish engineering connectivity or compatibility."
+                ["scope"] = "Explicit BRAN state, optional direct WORLD branch head/tail observations, explicitly selected P-point pairs, and directed native PCREF links only. No implicit traversal through another P-point of a component, no HREF/TREF P-point endpoint inference, and no geometric edges. Matching boundaries and one UI callback are not a database lock. Read completeness, proximity, reciprocal PCREF and observed cycles do not establish engineering connectivity or compatibility."
             };
+            if (request.IncludeBranchEndpoints)
+            {
+                var limits = (Dictionary<string, object>)result["limits"];
+                limits["branch_endpoint_budget"] = request.Branches.Count * 2;
+                limits["branch_specification_budget"] = request.Branches.Count;
+                limits["branch_endpoint_budget_scope"] = "Two direct BRAN head/tail attribute groups and one typed PSPEC per requested branch; separate from member, pair and trace budgets.";
+            }
             ConnectivitySnapshotErrors.BoundFields(result);
             return result;
         });
@@ -189,7 +196,7 @@ public sealed partial class E3d21Context : IE3d21ConnectivitySnapshotContext
                 ["same_project_instance"] = sameProject, ["same_mdb_instance"] = sameMdb, ["boundary_agreement"] = agrees } };
     }
 
-    private Dictionary<string, object> ConnectivityBranch(string reference, int limit)
+    private Dictionary<string, object> ConnectivityBranch(string reference, int limit, bool includeEndpoints)
     {
         DbElement branch = ResolveElementByType(reference, "BRAN");
         if (!IsUsable(branch) || NativeRead(() => branch.DbType) != DbType.Design || ElementType(branch) != "BRAN")
@@ -199,6 +206,21 @@ public sealed partial class E3d21Context : IE3d21ConnectivitySnapshotContext
         var members = new List<Dictionary<string, object>>();
         var seen = new HashSet<string>();
         var errors = new List<Dictionary<string, object>>();
+        Dictionary<string, object> endpointState = null;
+        if (includeEndpoints)
+        {
+            try
+            {
+                endpointState = ReadBranchEndpointStateOnUi(branch);
+                if (!Equals(endpointState["read_complete"], true))
+                    errors.Add(new Dictionary<string, object> { ["code"] = "branch_endpoint_state_incomplete" });
+            }
+            catch (Exception error)
+            {
+                ThrowIfNativeFaulted();
+                errors.Add(new Dictionary<string, object> { ["code"] = "branch_endpoint_state_failed", ["message"] = ConnectivitySnapshotErrors.Text(error.Message) });
+            }
+        }
         int probes = 0, lookaheadProbes = 0;
         bool? more = false;
         try
@@ -227,10 +249,12 @@ public sealed partial class E3d21Context : IE3d21ConnectivitySnapshotContext
             errors.Add(new Dictionary<string, object> { ["code"] = "member_read_failed", ["message"] = ConnectivitySnapshotErrors.Text(error.Message) });
         }
         bool complete = Equals(attributes["success"], true) && more == false && errors.Count == 0;
-        return new Dictionary<string, object> { ["element"] = identity, ["attributes"] = attributes, ["members"] = members,
+        var result = new Dictionary<string, object> { ["element"] = identity, ["attributes"] = attributes, ["members"] = members,
             ["member_limit"] = limit, ["returned_count"] = members.Count, ["has_more"] = more, ["truncated"] = more == true,
             ["member_probe_limit"] = limit + 1, ["member_probe_count"] = probes, ["lookahead_probe_count"] = lookaheadProbes,
             ["read_complete"] = complete, ["read_errors"] = errors };
+        if (includeEndpoints) result["endpoint_state"] = endpointState;
+        return result;
     }
 
     private static Dictionary<string, object> ConnectivityPairRead(ConnectivityPair pair)

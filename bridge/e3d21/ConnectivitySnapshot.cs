@@ -74,12 +74,13 @@ public sealed class ConnectivitySnapshotRequest
     public int MembersPerBranch { get; private set; }
     public int MaxHops { get; private set; }
     public int MaxNodes { get; private set; }
+    public bool IncludeBranchEndpoints { get; private set; }
     public IReadOnlyDictionary<string, string> ExpectedContext { get; private set; }
     public static readonly string[] ContextFields = { "session_id", "bridge_build", "project", "mdb", "current_element", "current_element_type" };
 
     public static ConnectivitySnapshotRequest Parse(JObject body)
     {
-        Fields(body, "branches", "pairs", "starts", "member_limit", "max_hops", "max_nodes", "expected_context");
+        Fields(body, "branches", "pairs", "starts", "member_limit", "max_hops", "max_nodes", "expected_context", "include_branch_endpoints");
         var branches = Array(body, "branches", BranchLimit).Select(token =>
         {
             var item = token as JObject;
@@ -110,6 +111,12 @@ public sealed class ConnectivitySnapshotRequest
         if (starts.Select(start => start.Key).Distinct().Count() != starts.Count)
             throw new ArgumentException("Duplicate typed trace start.");
         if (branches.Count + pairs.Count + starts.Count == 0) throw new ArgumentException("At least one explicit scope is required.");
+        JToken endpointOption = body["include_branch_endpoints"];
+        if (endpointOption != null && endpointOption.Type != JTokenType.Boolean)
+            throw new ArgumentException("include_branch_endpoints must be a boolean.");
+        bool includeEndpoints = endpointOption != null && endpointOption.Value<bool>();
+        if (includeEndpoints && branches.Count == 0)
+            throw new ArgumentException("include_branch_endpoints requires at least one explicit BRAN.");
         var expected = new Dictionary<string, string>();
         if (body["expected_context"] != null)
         {
@@ -131,6 +138,7 @@ public sealed class ConnectivitySnapshotRequest
             MembersPerBranch = Integer(body["member_limit"], 64, 1, MemberLimit),
             MaxHops = Integer(body["max_hops"], 8, 0, HopLimit),
             MaxNodes = Integer(body["max_nodes"], 64, Math.Max(1, starts.Count), NodeLimit),
+            IncludeBranchEndpoints = includeEndpoints,
             ExpectedContext = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(expected)
         };
     }

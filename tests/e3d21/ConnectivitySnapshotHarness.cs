@@ -58,16 +58,18 @@ namespace E3d21AiBridge
     // has no permissive implementation in this harness.
     public sealed partial class E3d21Context
     {
-        public static int Dispatches, TraceReads, PairReads, BranchReads;
+        public static int Dispatches, TraceReads, PairReads, BranchReads, BranchEndpointReads;
         public static bool Active, Fault, ChangeMdb, LoseCe, LostCe, FaultOnPair, LongErrors, ContextErrorAfterPair;
+        public static bool FailBranchEndpoints, PartialBranchEndpoints, FaultOnBranchEndpoints, ChangeMdbOnBranchEndpoints;
         private static bool inUi;
         public static readonly Dictionary<string, Dictionary<string, object>> Endpoints = new Dictionary<string, Dictionary<string, object>>();
         public static Aveva.Core.Database.DbElement Branch;
         public static void Reset()
         {
-            Dispatches = TraceReads = PairReads = BranchReads = 0;
+            Dispatches = TraceReads = PairReads = BranchReads = BranchEndpointReads = 0;
             Aveva.Core.Database.DbElement.MemberCalls = Aveva.Core.Database.DbElement.FailMemberOrdinal = 0;
             Active = Fault = ChangeMdb = inUi = LoseCe = LostCe = FaultOnPair = LongErrors = ContextErrorAfterPair = false;
+            FailBranchEndpoints = PartialBranchEndpoints = FaultOnBranchEndpoints = ChangeMdbOnBranchEndpoints = false;
             Endpoints.Clear();
             Aveva.Core.Database.Project.CurrentProject = new Aveva.Core.Database.Project();
             Aveva.Core.Database.MDB.CurrentMDB = new Aveva.Core.Database.MDB();
@@ -117,6 +119,22 @@ namespace E3d21AiBridge
                 ((Dictionary<string, string>)result["typed_read_errors"])["HBOR"] = new string('t', 10000);
             }
             return result;
+        }
+        // The endpoint reader itself is covered by BranchEndpointStateHarness.
+        // Here only the production snapshot's dispatch, opt-in and fault flow
+        // are tested against one recording reader with no nested dispatch.
+        private Dictionary<string, object> ReadBranchEndpointStateOnUi(Aveva.Core.Database.DbElement element)
+        {
+            return NativeRead(() =>
+            {
+                ++BranchEndpointReads;
+                if (!ReferenceEquals(element, Branch)) throw new Exception("Wrong branch passed to endpoint reader");
+                if (FaultOnBranchEndpoints) { Fault = true; ThrowIfNativeFaulted(); }
+                if (FailBranchEndpoints) throw new InvalidOperationException(new string('e', 10000));
+                if (ChangeMdbOnBranchEndpoints) Aveva.Core.Database.MDB.CurrentMDB = new Aveva.Core.Database.MDB();
+                return new Dictionary<string, object> { ["read_only"] = true, ["read_complete"] = !PartialBranchEndpoints,
+                    ["errors"] = new Dictionary<string, string>() };
+            });
         }
         private static Dictionary<string, object> ConnectionReadTraceEndpoint(string reference, int point, string type)
         {
@@ -182,6 +200,10 @@ internal static class ConnectivitySnapshotHarness
             "{\"starts\":[{\"refno\":\"=1/2\",\"point_number\":1}]}",
             "{\"starts\":[" + Start + "],\"max_hops\":true}", "{\"starts\":[" + Start + "],\"max_hops\":17}",
             "{\"starts\":[" + Start + "],\"max_nodes\":129}", "{\"starts\":[" + Start + "," + Start + "]}",
+            "{\"starts\":[" + Start + "],\"include_branch_endpoints\":true}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":1}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":null}",
+            "{\"branches\":[{\"refno\":\"/B\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":\"true\"}",
             "{\"starts\":[" + Start + "],\"expected_context\":{}}", "{\"starts\":[" + Start + "],\"write\":true}" };
         foreach (string json in invalid)
         {
@@ -193,6 +215,7 @@ internal static class ConnectivitySnapshotHarness
         E3d21Context.Endpoints["=1/3|TUBI|2"] = E3d21Context.Endpoint("=1/3", "TUBI", 2, "=1/2", "ELBO", 1);
         var batch = Read("{\"branches\":[{\"refno\":\"=1/1\",\"expected_type\":\"BRAN\"}],\"pairs\":[" + Pair + "],\"starts\":[" + Start + "]}");
         Check(Equals(batch["complete"], true) && E3d21Context.Dispatches == 1, "Batch did not use one dispatch");
+        Check(E3d21Context.BranchEndpointReads == 0, "Omitted endpoint option performed additional native reads");
         var trace = Trace(batch); var nodes = Rows(trace, "nodes"); var edges = Rows(trace, "edges");
         Check(nodes.Count == 2 && E3d21Context.TraceReads == 2, "Unexpected endpoint reads");
         Check(edges.All(edge => Equals(edge["relationship"], "reciprocal") && Equals(edge["cycle"], true)), "Reciprocal cycle was lost");
@@ -207,6 +230,44 @@ internal static class ConnectivitySnapshotHarness
         Check(((Dictionary<string, object>)Rows(batch, "pairs")[0]["data"])["pcref_correspondence"] is Dictionary<string, object>, "Pair metadata missing");
         Check(!JObject.FromObject(batch).ToString().Contains("engineering_compatible"), "Engineering verdict invented");
         Console.WriteLine("SNAPSHOT_RECEIPT:" + JObject.FromObject(new { ok = true, version = "E3D21", session_id = "session", bridge_build = Build, result = batch }).ToString(Newtonsoft.Json.Formatting.None));
+
+        E3d21Context.Reset();
+        string endpointRequest = "{\"branches\":[{\"refno\":\"=1/1\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":true}";
+        Check(Request(endpointRequest).IncludeBranchEndpoints, "Valid endpoint option was not parsed");
+        Check(!Request("{\"starts\":[" + Start + "],\"include_branch_endpoints\":false}").IncludeBranchEndpoints, "Explicit false changed legacy read scope");
+        batch = Read(endpointRequest.Replace("true", "false"));
+        Check(E3d21Context.BranchEndpointReads == 0 && !((Dictionary<string, object>)Rows(batch, "branches")[0]["data"]).ContainsKey("endpoint_state"), "False endpoint option performed extra reads or added evidence");
+        E3d21Context.Reset();
+        batch = Read(endpointRequest);
+        branch = (Dictionary<string, object>)Rows(batch, "branches")[0]["data"];
+        Check(Equals(batch["complete"], true) && E3d21Context.Dispatches == 1 && E3d21Context.BranchEndpointReads == 1 &&
+            Equals(((Dictionary<string, object>)branch["endpoint_state"])["read_complete"], true), "Endpoint reads did not share the branch callback");
+        Check(Equals(((Dictionary<string, object>)batch["limits"])["branch_endpoint_budget"], 2) &&
+            Equals(((Dictionary<string, object>)batch["limits"])["branch_specification_budget"], 1), "Endpoint/specification budgets were not disclosed separately");
+        E3d21Context.Reset(); E3d21Context.PartialBranchEndpoints = true;
+        batch = Read(endpointRequest);
+        branch = (Dictionary<string, object>)Rows(batch, "branches")[0]["data"];
+        Check(Equals(batch["complete"], false) && Equals(branch["read_complete"], false) && Rows(branch, "members").Count == 2 &&
+            Equals(((Dictionary<string, object>)branch["endpoint_state"])["read_complete"], false), "Partial endpoint evidence became complete or hid member reads");
+        E3d21Context.Reset(); E3d21Context.FailBranchEndpoints = true;
+        batch = Read(endpointRequest);
+        branch = (Dictionary<string, object>)Rows(batch, "branches")[0]["data"];
+        Check(Equals(batch["complete"], false) && branch["endpoint_state"] == null && Rows(branch, "members").Count == 2 &&
+            ((string)Rows(branch, "read_errors")[0]["message"]).Length == 4096, "Ordinary endpoint error discarded readable members or unbounded diagnostics");
+        E3d21Context.Reset(); E3d21Context.ChangeMdbOnBranchEndpoints = true;
+        batch = Read(endpointRequest.Substring(0, endpointRequest.Length - 1) + ",\"pairs\":[" + Pair + "]}");
+        Check(Equals(batch["complete"], false) && Equals(Rows(batch, "branches")[0]["matches_batch_context"], false) &&
+            E3d21Context.PairReads == 0, "Endpoint context drift retained binding or read later targets");
+        E3d21Context.Reset(); E3d21Context.FaultOnBranchEndpoints = true;
+        bool endpointFault = false;
+        try { Read(endpointRequest.Substring(0, endpointRequest.Length - 1) + ",\"pairs\":[" + Pair + "]}"); }
+        catch (InvalidOperationException) { endpointFault = true; }
+        Check(endpointFault && E3d21Context.BranchEndpointReads == 1 && E3d21Context.PairReads == 0 &&
+            Aveva.Core.Database.DbElement.MemberCalls == 0, "A native endpoint fault was swallowed or followed by SDK reads");
+
+        E3d21Context.Reset();
+        E3d21Context.Endpoints["=1/2|ELBO|1"] = E3d21Context.Endpoint("=1/2", "ELBO", 1, "=1/3", "TUBI", 2);
+        E3d21Context.Endpoints["=1/3|TUBI|2"] = E3d21Context.Endpoint("=1/3", "TUBI", 2, "=1/2", "ELBO", 1);
 
         E3d21Context.TraceReads = 0;
         trace = Trace(Read("{\"starts\":[" + Start + "],\"max_hops\":0}"));
@@ -304,6 +365,9 @@ internal static class ConnectivitySnapshotHarness
         string expected = "\"expected_context\":{\"session_id\":\"old-session\",\"bridge_build\":\"" + Build + "\",\"project\":\"APS\",\"mdb\":\"ALL\",\"current_element\":\"=1/90\",\"current_element_type\":\"EQUI\"}";
         batch = Read("{\"starts\":[" + Start + "]," + expected + "}");
         Check(Equals(batch["complete"], false) && E3d21Context.TraceReads == 0, "Stale expected context read targets");
+        batch = Read("{\"branches\":[{\"refno\":\"=1/1\",\"expected_type\":\"BRAN\"}],\"include_branch_endpoints\":true," + expected + "}");
+        Check(Equals(batch["complete"], false) && E3d21Context.BranchEndpointReads == 0 && E3d21Context.BranchReads == 0,
+            "Stale expected context read branch endpoint targets");
         expected = expected.Replace("old-session", "session").Replace(Build, Guid.Empty.ToString("D"));
         batch = Read("{\"starts\":[" + Start + "]," + expected + "}");
         Check(Equals(batch["complete"], false) && E3d21Context.TraceReads == 0, "Stale expected build was not compared to the observed MVID");

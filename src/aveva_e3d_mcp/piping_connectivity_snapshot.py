@@ -61,7 +61,7 @@ def _key(value: dict[str, Any]) -> tuple[str, str, int]:
 
 
 def connectivity_snapshot_parameters(args: Any) -> dict[str, Any]:
-    if not isinstance(args, dict) or set(args) - {"branches", "pairs", "starts", "member_limit", "max_hops", "max_nodes", "expected_context"}:
+    if not isinstance(args, dict) or set(args) - {"branches", "pairs", "starts", "member_limit", "max_hops", "max_nodes", "expected_context", "include_branch_endpoints"}:
         raise ValueError("Unknown connectivity snapshot fields")
     normalized: dict[str, Any] = {}
     for group, maximum in (("branches", 8), ("pairs", 16), ("starts", 16)):
@@ -96,6 +96,12 @@ def connectivity_snapshot_parameters(args: Any) -> dict[str, Any]:
         normalized[group] = rows
     if not any(normalized.values()):
         raise ValueError("At least one explicit branch, pair or trace start is required")
+    if "include_branch_endpoints" in args:
+        if type(args["include_branch_endpoints"]) is not bool:
+            raise ValueError("include_branch_endpoints must be a boolean")
+        if args["include_branch_endpoints"] and not normalized["branches"]:
+            raise ValueError("include_branch_endpoints requires at least one explicit branch")
+        normalized["include_branch_endpoints"] = args["include_branch_endpoints"]
     normalized.update(member_limit=_integer(args.get("member_limit", 64), 1, 64),
                       max_hops=_integer(args.get("max_hops", 8), 0, 16),
                       max_nodes=_integer(args.get("max_nodes", 64), max(1, len(normalized["starts"])), 128))
@@ -187,6 +193,149 @@ def _branch_coverage(data: Any, request: dict[str, Any], limit: int) -> bool:
     return (attrs.get("success") is True and attrs.get("refno") == data["element"]["refno"] and attrs.get("type") == "BRAN" and
             isinstance(values, dict) and set(values) == set(ATTRIBUTES) and all(isinstance(value, str) for value in values.values()) and
             attrs.get("errors") == {} and attrs.get("typed_read_errors") == {} and typed_valid)
+
+
+def _canonical_native_reference(value: Any) -> bool:
+    return (isinstance(value, str) and re.fullmatch(r"=[1-9][0-9]{0,9}/(?:0|[1-9][0-9]{0,9})", value) is not None
+            and all(int(part) <= 2147483647 for part in value[1:].split("/")))
+
+
+def _finite_number(value: Any, bound: float | None = None) -> bool:
+    if type(value) not in (int, float):
+        return False
+    if bound is not None:
+        return -bound <= value <= bound
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _branch_field(value: Any, attribute: str, *, reason: str | None = None) -> bool:
+    return (isinstance(value, dict) and value.get("attribute") == attribute and value.get("available") is True
+            and value.get("error") is None and value.get("raw_text_error") is None
+            and value.get("reason") == reason)
+
+
+def _branch_vector(value: Any, attribute: str, *, position: bool) -> list[float] | None:
+    if not _branch_field(value, attribute) or position and value.get("unit") != "mm":
+        return None
+    axes = [value.get(axis) for axis in ("x", "y", "z")]
+    if not all(_finite_number(axis, 1_000_000_000 if position else 1.000001) for axis in axes):
+        return None
+    if not position and abs(math.hypot(*axes) - 1) > 1e-6:
+        return None
+    return [float(axis) for axis in axes]
+
+
+def _branch_reference(value: Any, attribute: str) -> dict[str, Any] | None:
+    if not _branch_field(value, attribute) or not isinstance(value.get("raw_text"), str):
+        return None
+    status, refno = value.get("status"), value.get("refno")
+    if not isinstance(status, str):
+        return None
+    raw = value["raw_text"].strip()
+    if status == "unset":
+        if refno is not None or raw.casefold() not in {"nulref", "=0/0"}:
+            return None
+    elif status in {"resolved", "unresolved"}:
+        if not _canonical_native_reference(refno) or not raw or raw.casefold() in {"nulref", "=0/0"}:
+            return None
+        # A numeric formatted value must agree with the SDK reference. Names
+        # are retained as formatted evidence, without inferring resolution.
+        if raw.startswith("="):
+            try:
+                if _reference(raw) != refno:
+                    return None
+            except ValueError:
+                return None
+        if status == "resolved" and (not isinstance(value.get("type"), str) or not _TYPE.fullmatch(value["type"])
+                                     or not isinstance(value.get("name"), str)):
+            return None
+    else:
+        return None
+    return {key: value.get(key) for key in ("status", "refno", "type", "name")}
+
+
+def _bore_units(value: Any) -> bool:
+    # SDK millimetre units may report DIST while the dimensioned value's
+    # wrapper is BORE. Validate BORE on the original/converted dimensions;
+    # unit conversion uses the native name/short-name/factor receipt.
+    return (isinstance(value, dict) and isinstance(value.get("standard_dimension"), str) and bool(value["standard_dimension"].strip())
+            and all(isinstance(value.get(key), str) and value[key].strip() for key in ("name", "short_name"))
+            and _finite_number(value.get("factor")) and value["factor"] > 0)
+
+
+def _branch_bore(value: Any, attribute: str) -> float | None:
+    if not isinstance(value, dict) or not _finite_number(value.get("value_mm")):
+        return None
+    positive = value["value_mm"] > 0
+    if (not _branch_field(value, attribute, reason=None if positive else "non_positive")
+            or value.get("unit") != "mm" or value.get("positive") is not positive
+            or not all(_finite_number(value.get(key)) for key in ("native_value", "database_value"))
+            or not all(isinstance(value.get(key), dict) and value[key].get("standard_dimension") == "BORE"
+                       for key in ("dimension", "converted_dimension"))
+            or not all(_bore_units(value.get(key)) for key in ("native_units", "database_units", "converted_units"))):
+        return None
+    check = value.get("conversion_validation")
+    if (not isinstance(check, dict) or check.get("dimension_matches") is not True
+            or check.get("unit_name_short_name_and_factor_match") is not True):
+        return None
+    wanted, actual = check.get("requested_units"), check.get("converted_units")
+    if (not _bore_units(wanted) or not _bore_units(actual) or actual != value["converted_units"]
+            or wanted["short_name"].casefold() != "mm"
+            or any(actual[key].casefold() != wanted[key].casefold() for key in ("name", "short_name"))
+            or abs(actual["factor"] - wanted["factor"]) > max(1.0, abs(wanted["factor"])) * 1e-12):
+        return None
+    return float(value["value_mm"])
+
+
+def _branch_endpoint_state(data: Any, request: dict[str, Any], binding: bool | None) -> dict[str, Any]:
+    state = data.get("endpoint_state") if isinstance(data, dict) else None
+    frame = state.get("frame") if isinstance(state, dict) else None
+    identity = data.get("element") if isinstance(data, dict) else None
+    identity_verified = (_identity(identity, request) and _canonical_native_reference(identity.get("refno")))
+    frame_verified = (identity_verified and isinstance(frame, dict) and frame.get("requested") == "WORLD"
+                      and frame.get("type") == "WORL" and frame.get("resolution_method") == "target_owner_chain"
+                      and _canonical_native_reference(frame.get("refno"))
+                      and frame["refno"].split("/", 1)[0] == identity["refno"].split("/", 1)[0])
+    available = (isinstance(state, dict) and state.get("read_only") is True and state.get("errors") == {} and identity_verified
+                 and frame_verified and binding is True)
+    specification = _branch_reference(state.get("specification"), "PSPEC") if isinstance(state, dict) else None
+    endpoints = state.get("endpoints") if isinstance(state, dict) else None
+    rows = {}
+    fields_complete = []
+    for role, prefix in (("head", "H"), ("tail", "T")):
+        point = endpoints.get(role) if isinstance(endpoints, dict) else None
+        position = _branch_vector(point.get("position"), prefix + "POS", position=True) if isinstance(point, dict) else None
+        direction = _branch_vector(point.get("direction"), prefix + "DIR", position=False) if isinstance(point, dict) else None
+        bore = _branch_bore(point.get("bore"), prefix + "BOR") if isinstance(point, dict) else None
+        reference = _branch_reference(point.get("connection_reference"), prefix + "REF") if isinstance(point, dict) else None
+        connection = point.get("connection_type") if isinstance(point, dict) else None
+        connection_type = connection.get("value") if _branch_field(connection, prefix + "CON") and isinstance(connection.get("value"), str) else None
+        valid = (isinstance(point, dict) and point.get("branch_end") == role and point.get("read_complete") is True
+                 and point.get("errors") == {} and position is not None and direction is not None and bore is not None
+                 and reference is not None and connection_type is not None)
+        fields_complete.append(valid)
+        # Invalid fields remain in the raw native reply. The report never
+        # presents them as bound endpoint facts, including on context drift.
+        verified = valid and available
+        rows[role] = {"branch_end": role, "complete": verified,
+                      "status": "native_fields_verified" if verified else "partial_or_unverified",
+                      "position_world_mm": position if verified else None,
+                      "direction_world": direction if verified else None,
+                      "bore_mm": bore if verified else None,
+                      "bore_positive": bore > 0 if verified else None,
+                      "connection_type": connection_type if verified else None,
+                      "connection_reference": reference if verified else {"status": "unknown", "refno": None}}
+    coverage = (isinstance(state, dict) and state.get("read_only") is True and state.get("read_complete") is True
+                and state.get("errors") == {} and frame_verified and all(fields_complete)
+                and specification is not None)
+    return {"available": available, "complete": coverage and binding is True, "binding": binding,
+            "read_coverage_verified": coverage, "frame": deepcopy(frame) if available else None,
+            "endpoints": rows, "specification": specification if available and specification is not None else {"status": "unknown", "refno": None},
+            "engineering_compatibility": "not_assessed",
+            "scope": "Native BRAN head/tail attributes only; no P-point indices, compatibility, connectability or route readiness are inferred."}
 
 
 def _pair_coverage(data: Any, request: dict[str, Any]) -> bool:
@@ -361,11 +510,19 @@ def connectivity_snapshot_report(reply: Any, request: dict[str, Any]) -> dict[st
                             _pair_coverage(data, wanted) if group == "pairs" else _trace_coverage(data, request))
             except (ValueError, TypeError, KeyError, AttributeError):
                 coverage = False
+            endpoint_state = None
+            if group == "branches" and request.get("include_branch_endpoints") is True:
+                endpoint_binding = _agreement([item_binding, item.get("kind") == kind,
+                    type(item.get("index")) is int and item["index"] == index, item.get("requested") == wanted])
+                endpoint_state = _branch_endpoint_state(data, wanted, endpoint_binding)
+                coverage = coverage and endpoint_state["read_coverage_verified"]
             complete = (item.get("kind") == kind and type(item.get("index")) is int and item["index"] == index and
                         item.get("requested") == wanted and item.get("read_complete") is True and item.get("complete") is True and
                         item.get("read_errors") == [] and coverage and item_binding is True)
             groups[group].append({"index": index, "complete": complete, "binding": item_binding,
                                   "read_coverage_verified": coverage, "requested": wanted, "data": data})
+            if endpoint_state is not None:
+                groups[group][-1]["endpoint_state"] = endpoint_state
             if not complete:
                 issues.append(f"{group}[{index}]_incomplete")
     complete = not issues and result.get("complete") is True and result.get("success") is True and result.get("read_errors") == []
@@ -378,6 +535,18 @@ def connectivity_snapshot_report(reply: Any, request: dict[str, Any]) -> dict[st
             values = data.get("attributes", {}).get("values", {}) if isinstance(data.get("attributes"), dict) else {}
             values = values if isinstance(values, dict) else {}
             lines.append(f"| {_cell(item['requested']['refno'])} | {_cell(data.get('returned_count'))}/{request['member_limit']} | {_cell(data.get('member_probe_count'))}/{request['member_limit'] + 1} | {_cell(values.get('HREF'))} | {_cell(values.get('TREF'))} | {'complete' if item['complete'] else 'partial/unverified'} |")
+        if request.get("include_branch_endpoints") is True:
+            lines += ["", "Native BRAN endpoints in WORLD; read coverage is not connection compatibility or route readiness.",
+                      "| BRAN end | Position (mm) | Direction | Bore (mm) | HCON/TCON | HREF/TREF state | PSPEC state | Coverage |",
+                      "|---|---|---|---:|---|---|---|---|"]
+            for item in groups["branches"]:
+                endpoint_state = item["endpoint_state"]
+                for role in ("head", "tail"):
+                    point = endpoint_state["endpoints"][role]
+                    lines.append(f"| {_cell(item['requested']['refno'])} {role} | {_cell(point['position_world_mm'])} | "
+                                 f"{_cell(point['direction_world'])} | {_cell(point['bore_mm'])} | {_cell(point['connection_type'])} | "
+                                 f"{_cell(point['connection_reference']['status'])} | {_cell(endpoint_state['specification']['status'])} | "
+                                 f"{'complete' if point['complete'] else 'partial/unverified'} |")
     if groups["pairs"]:
         lines += ["", "| Selected P-points | Position evidence | PCREF evidence | Coverage |", "|---|---|---|---|"]
         for item in groups["pairs"]:
@@ -453,6 +622,8 @@ def register_connectivity_snapshot(server: Any, bridge: Any) -> None:
         "Each item keeps read coverage and session/build/project/MDB/typed-CE binding. max_nodes counts trace endpoint inspections, "
         "including alias resolutions; pair endpoints and branch members have independent disclosed bounds. Starts are hop 0. "
         "No traversal between component P-points, geometric edges or engineering connectivity/compatibility verdict is inferred. "
+        "include_branch_endpoints optionally reads typed WORLD head/tail attributes and PSPEC for selected branches; it requires "
+        "the updated native Addin and rebuilding/reloading older Addins. No PH/PT P-point numbers are inferred. "
         "Inspect report, each complete flag, read_errors and truncated; one callback is not a database lock.",
         {"type": "object", "properties": {
             "branches": {"type": "array", "maxItems": 8, "default": [], "items": {"type": "object", "properties": {
@@ -462,9 +633,13 @@ def register_connectivity_snapshot(server: Any, bridge: Any) -> None:
                 "first": endpoint, "second": endpoint, "tolerance_mm": {"type": "number", "minimum": 0, "maximum": 1000000}},
                 "required": ["first", "second", "tolerance_mm"], "additionalProperties": False}},
             "starts": {"type": "array", "maxItems": 16, "default": [], "items": endpoint},
+            "include_branch_endpoints": {"type": "boolean", "default": False,
+                "description": "Opt in to typed WORLD BRAN head/tail and PSPEC reads. True requires branches; read completeness does not establish connectivity or route readiness. Requires the updated native Addin."},
             "member_limit": {"type": "integer", "minimum": 1, "maximum": 64, "default": 64},
             "max_hops": {"type": "integer", "minimum": 0, "maximum": 16, "default": 8},
             "max_nodes": {"type": "integer", "minimum": 1, "maximum": 128, "default": 64},
             "expected_context": {"type": "object", "properties": {field: {"type": "string", "minLength": 1, "maxLength": 512} for field in CONTEXT_FIELDS},
                                  "required": list(CONTEXT_FIELDS), "additionalProperties": False}},
+         "allOf": [{"if": {"properties": {"include_branch_endpoints": {"const": True}}, "required": ["include_branch_endpoints"]},
+                    "then": {"required": ["branches"], "properties": {"branches": {"minItems": 1}}}}],
          "additionalProperties": False}, lambda args: piping_connectivity_snapshot(bridge, args), read_only=True)
