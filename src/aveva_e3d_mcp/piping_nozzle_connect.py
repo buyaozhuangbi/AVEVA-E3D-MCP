@@ -11,6 +11,7 @@ from threading import Lock
 from typing import Any
 
 from .bridge import BridgeClient, BridgeError, pml_script_request_id
+from .native_read_guard import FaultStoppingBridge as _FaultStoppingBridge
 from .piping_centerline import _connection_reference_state
 from .piping_connectivity_snapshot import (
     _branch_bore, _branch_reference, _branch_vector, _stop_native_fault, piping_connectivity_snapshot,
@@ -71,33 +72,6 @@ def _parameters(args: Any, *, verification: bool = False) -> tuple[dict[str, Any
     return request, dry_run
 
 
-class _FaultStoppingBridge:
-    """Prevent even compound legacy readers from following a native fault."""
-    def __init__(self, bridge: BridgeClient):
-        self.bridge = bridge
-        self.fault: BridgeError | None = None
-
-    def __getattr__(self, name: str) -> Any:
-        value = getattr(self.bridge, name)
-        if not callable(value):
-            return value
-
-        def guarded(*args: Any, **kwargs: Any) -> Any:
-            if self.fault is not None:
-                raise self.fault
-            try:
-                reply = value(*args, **kwargs)
-                _stop_native_fault(reply)
-                return reply
-            except BridgeError as error:
-                try:
-                    _stop_native_fault(error.diagnostics)
-                except BridgeError:
-                    self.fault = error
-                raise
-        return guarded
-
-
 def _strict_context(bridge: _FaultStoppingBridge) -> dict[str, Any]:
     try:
         value = _context(bridge)
@@ -119,8 +93,12 @@ def _envelope(reply: Any, before: dict[str, Any], *, build: bool = True) -> dict
     return reply["result"]
 
 
-def _access(bridge: _FaultStoppingBridge, refs: list[str], before: dict[str, Any], *, writable: bool) -> dict[str, Any]:
-    result = _envelope(bridge.element_access(refs), before, build=False)
+def _access(bridge: _FaultStoppingBridge, refs: list[str], before: dict[str, Any], *, writable: bool,
+            evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+    reply = bridge.element_access(refs)
+    if evidence is not None:
+        evidence["access_reply"] = deepcopy(reply)
+    result = _envelope(reply, before, build=False)
     identity = before["identity"]
     _require(result.get("success") is True and result.get("scan_complete") is True
              and result.get("identity_unchanged") is True
@@ -162,10 +140,13 @@ def _angle(a: list[float], b: list[float]) -> float:
     return math.degrees(math.atan2(math.hypot(*cross), math.fsum(x*y for x, y in zip(a, b))))
 
 
-def _database_identities(bridge: _FaultStoppingBridge, before: dict[str, Any]) -> list[dict[str, Any]]:
+def _database_identities(bridge: _FaultStoppingBridge, before: dict[str, Any], *,
+                         evidence: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     context = before["identity"]
     expected = hashlib.sha256((context["session_id"] + "\n" + context["project"] + "\n" + context["mdb"]).encode()).hexdigest()
     reply = bridge.database_identity_snapshot(expected)
+    if evidence is not None:
+        evidence["database_identity_reply"] = deepcopy(reply)
     _require(isinstance(reply, dict) and reply.get("ok") is True and reply.get("version") == "E3D21", "Database identity envelope unavailable")
     data = reply.get("result", {})
     _require(data.get("success") is True and data.get("available") is True and data.get("complete") is True
@@ -193,21 +174,39 @@ def _database_identities(bridge: _FaultStoppingBridge, before: dict[str, Any]) -
 
 
 def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected: bool,
-             expected_session_id: str | None = None) -> dict[str, Any]:
+             expected_session_id: str | None = None, evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Diagnostics stay outside the returned state, and therefore outside the
+    # reviewed revision. Raw replies are retained before field validation and
+    # never promoted to a coherent connection proof after a failed read.
+    retain_replies = evidence is not None
+    evidence = {} if evidence is None else evidence
+    evidence.update(format=1, complete=False, read_only=True, context_consistency_verified=False,
+                    execution_history_verified=False, requested_state="connected" if connected else "open",
+                    requested_links=deepcopy(request["links"]), stage="initial_context", branches={},
+                    links_checked=[], nozzle_reads=[],
+                    scope="Partial current SDK observations only. Earlier link checks do not prove an executed batch prefix, "
+                          "a consistent final state, or that unread links are disconnected. No CONNECT is replayed.")
     before = _strict_context(bridge)
+    evidence.update(context_before=deepcopy(before["identity"]), stage="session_guard")
     _require(expected_session_id is None or before["identity"]["session_id"] == expected_session_id,
              "Connection observation session changed; no target was read")
     branches = list(dict.fromkeys(link["branch_refno"] for link in request["links"]))
     refs = list(dict.fromkeys(ref for link in request["links"] for ref in (link["branch_refno"], link["nozzle_refno"])))
-    databases = _database_identities(bridge, before)
-    access = _access(bridge, refs, before, writable=not connected)
+    evidence["stage"] = "database_identities"
+    databases = _database_identities(bridge, before, evidence=evidence if retain_replies else None)
+    evidence["stage"] = "element_access"
+    access = _access(bridge, refs, before, writable=not connected, evidence=evidence if retain_replies else None)
+    evidence["stage"] = "database_binding"
     for row in access.values():
         database = row["database"]
         matches = [item for item in databases if item["number"] == database["number"]]
         _require(len(matches) == 1 and all(matches[0][key] == database[key] for key in ("name", "number", "extract_number")),
                  "Target database number is ambiguous or differs from the complete MDB identity scan")
+    evidence["stage"] = "branch_snapshot"
     snapshot = piping_connectivity_snapshot(bridge, {"branches": [{"refno": ref, "expected_type": "BRAN"} for ref in branches],
         "include_branch_endpoints": True, "member_limit": 64})
+    if retain_replies:
+        evidence["branch_snapshot_reply"] = deepcopy(snapshot)
     native = _envelope(snapshot, before)
     _require(native.get("success") is True and native.get("report", {}).get("complete") is True,
              "Complete typed BRAN endpoint state required")
@@ -216,35 +215,47 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
         _require(all(sample.get(key) == before["identity"][key] for key in ("session_id", "bridge_build", "project", "mdb", "current_element")),
                  "Branch snapshot context changed")
     branch_states = {}
+    evidence["branches"] = branch_states
     for refno, item in zip(branches, native["report"]["items"]["branches"]):
+        evidence.update(stage="branch_state", current_branch=refno)
         state = item["endpoint_state"]
         _require(item.get("complete") is True and state.get("complete") is True
                  and state.get("specification", {}).get("status") == "resolved"
                  and state["specification"].get("type") == "SPEC", "Resolved BRAN PSPEC required")
         raw = native["branches"][branches.index(refno)]["data"]
-        tube = _attributes(bridge, refno, "BRAN", ["HSTU"])
         branch_states[refno] = {"frame": state["frame"], "endpoints": state["endpoints"], "specification": state["specification"],
-                              "attributes": raw["attributes"], "members": raw["members"], "head_tube": tube}
+                              "attributes": raw["attributes"], "members": raw["members"]}
+        evidence["stage"] = "head_tube"
+        branch_states[refno]["head_tube"] = _attributes(bridge, refno, "BRAN", ["HSTU"])
+    evidence.pop("current_branch", None)
     links = []
+    evidence["links_checked"] = links
     for link in request["links"]:
+        evidence.update(stage="target_database", current_link=deepcopy(link))
         branch, end, nozzle = link["branch_refno"], link["branch_end"], link["nozzle_refno"]
         _require(access[branch]["database"] == access[nozzle]["database"], "Both targets must be in the same actual Design database/extract")
         database_name = access[branch]["database"]["name"]
         _require(re.fullmatch(r"[A-Za-z0-9_/-]{1,128}", database_name) is not None,
                  "Database name cannot be represented in a restricted generated PML guard")
         state = branch_states[branch]
+        evidence["stage"] = "nozzle_read"
         point_reply = bridge.connection_points(nozzle, "WORLD", [1], expected_type="NOZZ")
+        if retain_replies:
+            evidence["nozzle_reads"].append({"selection": deepcopy(link), "reply": deepcopy(point_reply)})
+        evidence["stage"] = "nozzle_binding"
         point_result = _envelope(point_reply, before)
         _require(point_result.get("success") is True and point_result.get("complete") is True and point_result.get("errors") == {}
                  and _source_binding(point_reply, before, before, source_kind="connection_points", requested_refno=nozzle,
                     requested_type="NOZZ", requested_point=1)["matches_enclosing_context"] is True,
                  "Native NOZZ P1 binding or coverage unverified")
+        evidence["stage"] = "nozzle_frame"
         _require(point_result.get("frame", {}).get("requested") == "WORLD"
                  and point_result["frame"].get("type") == "WORL"
                  and point_result["frame"].get("refno") == state["frame"]["refno"], "BRAN and NOZZ WORLD frames differ")
         points = point_result.get("points")
         _require(isinstance(points, list) and len(points) == 1 and type(points[0].get("number")) is int and points[0]["number"] == 1,
                  "Exact native NOZZ P1 required")
+        evidence["stage"] = "nozzle_geometry"
         point = points[0]
         exists = point.get("exists", {})
         _require(point.get("complete") is True and point.get("errors") == {} and exists.get("attribute") == "PPEXST"
@@ -260,27 +271,33 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
                  and code.get("reason") is None
                  and isinstance(code.get("value"), str) and bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,15}", code["value"])),
                  "NOZZ P1 position/direction/bore/connection code unavailable")
+        evidence["stage"] = "nozzle_reference"
         reference = point_result.get("references", {}).get("CREF", {})
         _require(isinstance(reference, dict) and reference.get("attribute", "CREF") == "CREF", "Contradictory NOZZ CREF attribute")
         cref = _branch_reference({**reference, "attribute": "CREF"}, "CREF")
         _require(cref is not None, "NOZZ CREF evidence unavailable")
         target = state["endpoints"][end]
+        evidence["stage"] = "endpoint_geometry"
         _require(target.get("complete") is True and target.get("bore_positive") is True
                  and math.dist(position, target["position_world_mm"]) <= request["position_tolerance_mm"]
                  and _angle(direction, target["direction_world"]) <= request["direction_tolerance_degrees"]
                  and abs(bore - target["bore_mm"]) <= BORE_TOLERANCE_MM, "BRAN end and NOZZ P1 geometry or bore differ")
         if connected:
+            evidence["stage"] = "reciprocal_references"
             _require(target["connection_reference"].get("status") == "resolved"
                      and target["connection_reference"].get("refno") == nozzle
                      and target["connection_reference"].get("type") == "NOZZ"
                      and cref.get("status") == "resolved" and cref.get("refno") == branch and cref.get("type") == "BRAN",
                      "Reciprocal HREF/TREF and NOZZ CREF do not match")
             cend = reference.get("end", {})
+            evidence["stage"] = "nozzle_cend"
             _require(cend.get("attribute") == "CEND" and cend.get("available") is True and cend.get("error") is None
                      and cend.get("reason") is None
                      and cend.get("value") == end.upper(), "NOZZ CEND does not identify the selected BRAN end")
+            evidence["stage"] = "connection_code"
             _require(target["connection_type"] == code["value"], "BRAN connection code readback differs from NOZZ")
         else:
+            evidence["stage"] = "open_references"
             _require(target["connection_reference"].get("status") == "unset" and cref.get("status") == "unset"
                      and _connection_reference_state(point.get("connection_reference")) == "unset",
                      "Both selected branch reference and NOZZ CREF/PCREF must be explicitly unset")
@@ -289,8 +306,12 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
                       "database_name": database_name,
                       "branch_connection_type": target["connection_type"],
                       "specification": state["specification"]})
+    evidence.pop("current_link", None)
+    evidence["stage"] = "final_context"
     after = _strict_context(bridge)
+    evidence.update(context_after=deepcopy(after["identity"]), stage="context_comparison")
     _require(before["identity"] == after["identity"], "Context changed during connection observation")
+    evidence.update(complete=True, context_consistency_verified=True, stage="complete")
     return {"context": before["identity"], "links": links, "branches": branch_states, "access": access, "database_identities": databases}
 
 
@@ -432,6 +453,7 @@ class NativeNozzleConnector:
                     del self._requests[completed]
                 self._requests[request_id] = {"fingerprint": fingerprint, "completed": False, "result": {**result, "status": "request_in_progress"}}
         safe = _FaultStoppingBridge(self.bridge)
+        readback_evidence: dict[str, Any] = {}
         try:
             state, prepared = self._prepare(request)
             result.update(available=True, **prepared, preflight=state)
@@ -454,12 +476,15 @@ class NativeNozzleConnector:
                                                    expected_session_id=args["expected_session_id"])
                 result["native_execution"] = executed
                 _script_completed(executed, result, prepared["source_sha256"], _MARKER)
-                readback = _observe(safe, request, connected=True, expected_session_id=prepared["expected_session_id"])
+                readback = _observe(safe, request, connected=True, expected_session_id=prepared["expected_session_id"],
+                                    evidence=readback_evidence)
                 result["readback"] = readback
                 changes = _compare_readback(request, state, readback)
                 result.update(success=True, status="connected_verified", readback_verified=True, readback=readback, side_effect_review=changes)
         except Exception as error:
             result["errors"].append({"type": type(error).__name__, "message": str(error)[:2048]})
+            if readback_evidence and not readback_evidence["complete"]:
+                result["readback_diagnostics"] = deepcopy(readback_evidence)
             if isinstance(error, BridgeError):
                 result["bridge_diagnostics"] = error.diagnostics
                 result["outcome_uncertain"] = result["execution_attempted"] and bool(error.outcome_uncertain or error.transport_error or error.response_invalid)
@@ -484,9 +509,10 @@ class NativeNozzleConnector:
         envelope = {"ok": True, "version": self.bridge._selected_version(None), "result": result}
         if self.bridge.settings.mode != "bridge" or envelope["version"] != "E3D21":
             return envelope
+        readback_evidence: dict[str, Any] = {}
         try:
             state = _observe(_FaultStoppingBridge(self.bridge), request, connected=True,
-                             expected_session_id=args["expected_session_id"])
+                             expected_session_id=args["expected_session_id"], evidence=readback_evidence)
             result["readback"] = state
             revision = _plan_revision(request, state)
             _require(args["expected_session_id"] == state["context"]["session_id"], "Verification session changed")
@@ -495,6 +521,8 @@ class NativeNozzleConnector:
                           plan_revision=revision, plan_binding_verified="expected_plan_revision" in args, readback=state)
         except Exception as error:
             result.update(status="verification_failed", errors=[{"type": type(error).__name__, "message": str(error)[:2048]}])
+            if readback_evidence and not readback_evidence["complete"]:
+                result["readback_diagnostics"] = deepcopy(readback_evidence)
             if isinstance(error, BridgeError):
                 result["bridge_diagnostics"] = error.diagnostics
         return envelope

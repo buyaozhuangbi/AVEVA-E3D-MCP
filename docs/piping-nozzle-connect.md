@@ -33,9 +33,13 @@ REF 必须是规范数字引用，不接受名称、通配符或 PML。位置容
 
 宏执行完成后，工具重新读取双方，核对 BRAN 的 HREF/TREF、喷嘴 CREF/CEND、WORLD 几何、口径及连接代码。还比较未选端点、PSPEC、成员身份和顺序，并报告 HSTU 前后变化；HSTU 改变时 `side_effect_review.review_required=true`。只有独立读回通过才返回连接已核实；宏完成消息本身不能替代读回。完整观察后比较失败仍保留 `readback`，便于恢复分析。`route_geometry_verified=false`，因为不验证所有组件姿态、隐式管材目录和长度。原生数据库故障立即停止后续观察。
 
+观察中途失败时，`readback_diagnostics` 保留已经返回的原始回执、已读 BRAN、已检查链接、当前阶段和上下文边界。它的 `complete`、`context_consistency_verified`、`execution_history_verified` 为 false；已检查链接不证明提交顺序或整批连接状态。根据该证据和原 UUID 查询执行日志，再做独立只读核验，不自动重放。
+
 批次顺序执行，不能原子回滚。后续项失败时，前序连接可能已经生效；返回提交状态、原生回执和残留未知信息，不自动断开或重放。提交超时或断连时保留 `outcome_uncertain` 和原 UUID/session，先使用 `e3d_pml_script_status` 查询原执行，不用新 UUID 自动重试。进程内请求表和会话内原生日志防止重复提交，但不提供跨 E3D 会话永久幂等。
 
 `e3d_piping_nozzle_connection_verify` 使用相同的 `links`、容差和必填 `expected_session_id`，独立只读检查当前双向连接；可附加原预览的 `expected_plan_revision` 绑定计划。它不重放 CONNECT，也不证明连接由某次历史请求创建。只读核验不需要命令权限。
+
+在[建模工作流](modeling-team-workflows.md)中可使用 `operation=piping_nozzle_connect`。已有元素传显式数字 REF；依赖前序路线创建的 BRAN，可在链接条目中用 `branch_task_id` 替代 `branch_refno`。协调器从已核实的输出中选择 BRAN，再独立刷新连接预览和修订号。连接完成使用本工具的专用核验，不复用要求 HREF/TREF 为空的路线创建核验。
 
 此版本不支持 BRAN→BRAN、任意组件 P-point、改接已有连接、跨数据库连接或 inter-DB 宏。读取和宏内保护均不是数据库锁，连接核验也不等同于目录适用性、压力等级、管外径净距或设计标准审核。
 

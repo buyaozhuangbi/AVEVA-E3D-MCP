@@ -7,6 +7,7 @@ from typing import Any
 
 from .bridge import BridgeClient, BridgeError, element_access_refnos
 from .context_snapshot import context_snapshot
+from .native_read_guard import FaultStoppingBridge
 from .piping_batch_route import MAX_CANDIDATES_PER_ROUTE, MAX_OBSTACLE_CANDIDATES_PER_ROUTE, optimize_batch_routes, batch_route_schema, validate_batch_routes
 from .piping_connectivity_snapshot import _native_fault, _stop_native_fault
 from .piping_route_plan import _context_agreement, _endpoints, _identity, _response_ok, _source_binding
@@ -107,6 +108,12 @@ def _create_geometry_draft(route: dict[str, Any], endpoints: list[dict[str, Any]
             for role, endpoint in zip(("head", "tail"), create_endpoints)]
         nozzle_handoff["position_tolerance_mm"] = create_options["position_tolerance_mm"]
         nozzle_handoff["direction_tolerance_degrees"] = min(create_options["direction_tolerance_degrees"], 1)
+        nozzle_handoff["modeling_team"] = {
+            "operation": "piping_nozzle_connect",
+            "branch_binding_field": "arguments.links[].branch_task_id",
+            "requires": "Assign the preceding piping_route task_id to every link; the workflow resolves its unique verified BRAN output before a fresh connection preview.",
+            "model_write_authorized": False,
+        }
     return {
         "status": "geometry_only_requires_fresh_native_preflight" if native_tolerance and native_angles else "not_native_create_compatible",
         "model_write_authorized": False,
@@ -133,13 +140,33 @@ def _error(errors: list[dict[str, Any]], stage: str, exc: Any) -> None:
     if isinstance(exc, BridgeError):
         row.update({key: getattr(exc, key) for key in ("http_status", "transport_error", "response_invalid")
                     if hasattr(exc, key)})
+        if exc.diagnostics is not None:
+            row["bridge_diagnostics"] = deepcopy(exc.diagnostics)
     errors.append(row)
+
+
+def _context(bridge: FaultStoppingBridge) -> dict[str, Any]:
+    snapshot = context_snapshot(bridge, bridge.settings)
+    # context_snapshot reports exceptions as data. Preserve the latch even if
+    # that helper caught the fault and attempted its final health sample.
+    if bridge.fault is not None:
+        raise bridge.fault
+    _stop_native_fault(snapshot)
+    return _identity(snapshot)
+
+
+def _fault_result(result: dict[str, Any], exc: Any) -> bool:
+    if isinstance(exc, BridgeError) and _native_fault(exc.diagnostics):
+        result.update(status="native_fault_stopped", native_fault_stopped=True,
+                      bridge_diagnostics=deepcopy(exc.diagnostics))
+        return True
+    return False
 
 
 def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[str, Any]:
     required = {"endpoints", "routes", "bend_radius_mm", "minimum_straight_mm",
                 "position_tolerance_mm", "direction_tolerance_degrees"}
-    allowed = required | {"obstacles_world_mm", "clearance_mm"}
+    allowed = required | {"obstacles_world_mm", "clearance_mm", "pipe_outer_radius_mm"}
     if not isinstance(args, dict) or not required <= set(args) or set(args) - allowed:
         raise ValueError("Batch route planning requires endpoints, routes and explicit geometric constraints")
     endpoints = _endpoints(args.get("endpoints"))
@@ -159,8 +186,9 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
         "scope": "Read-only route candidate ranking from explicit native WORLD P-point observations. Selected endpoints include "
                  "PCREF assignment evidence only; it does not establish connection compatibility. success/complete "
                  "describe the bound native reads; optimization_complete separately says whether every requested pair has a ranked route. "
-                 "Optional caller-supplied WORLD AABBs are checked against input polylines with explicit clearance. "
-                 "No model write, endpoint connection, automatic obstacle discovery, filleted-arc/pipe-envelope clearance "
+                 "Optional caller-supplied WORLD AABBs are checked against input polylines and analytic 90-degree fillets, "
+                 "padded by explicit clearance and optional caller pipe outer radius. "
+                 "No model write, endpoint connection, automatic obstacle discovery, actual pipe-size validation "
                  "or engineering suitability verdict is performed.",
     }
     envelope = {"ok": True, "version": version, "result": result}
@@ -169,10 +197,12 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
                                      "message": "Batch route planning requires E3D21 bridge mode"})
         return envelope
 
+    bridge = FaultStoppingBridge(bridge)
     try:
-        before = _identity(context_snapshot(bridge, bridge.settings))
+        before = _context(bridge)
     except Exception as exc:
         _error(result["read_errors"], "context_before", exc)
+        _fault_result(result, exc)
         return envelope
     result["context"]["before"] = before
     if before.get("complete") is not True:
@@ -199,16 +229,21 @@ def piping_batch_route_plan(bridge: BridgeClient, args: dict[str, Any]) -> dict[
         except Exception as exc:
             replies[key] = None
             _error(result["read_errors"], "connection_points", exc)
-            if isinstance(exc, BridgeError) and _native_fault(exc.diagnostics):
-                result.update(status="native_fault_stopped", native_fault_stopped=True,
-                              bridge_diagnostics=deepcopy(exc.diagnostics))
+            if _fault_result(result, exc):
+                result["endpoint_reads"] = [
+                    {**group_requests[read_key], "response": replies.get(read_key)}
+                    for read_key in group_requests]
                 return envelope
 
     try:
-        after = _identity(context_snapshot(bridge, bridge.settings))
+        after = _context(bridge)
     except Exception as exc:
         after = {"complete": False, "identity": {}}
         _error(result["read_errors"], "context_after", exc)
+        if _fault_result(result, exc):
+            result["endpoint_reads"] = [
+                {**request, "response": replies.get(key)} for key, request in group_requests.items()]
+            return envelope
     result["context"]["after"] = after
     agreement = _context_agreement(before, after)
     result["context"]["boundary_agreement"] = agreement
@@ -272,8 +307,9 @@ def register_piping_batch_route_plan(server: McpServer, bridge: BridgeClient) ->
         "for every explicitly paired head and tail. The objective and selected geometry are returned per route for "
         f"immediate review. The default search evaluates at most {MAX_CANDIDATES_PER_ROUTE} candidates per route; optional "
         f"caller-supplied obstacles_world_mm raises the limit to {MAX_OBSTACLE_CANDIDATES_PER_ROUTE}, adds bounded "
-        "outer-envelope detours and rejects input polylines touching "
-        "the WORLD boxes expanded by clearance_mm. This is a polyline-only constraint. The beam search combines "
+        "outer-envelope detours and rejects input polyline segments or analytic 90-degree fillet arcs touching "
+        "the WORLD boxes expanded by clearance_mm plus optional pipe_outer_radius_mm. The caller outer radius is explicit; "
+        "it is not inferred from nominal bore or verified against the catalogue. The beam search combines "
         "all feasible candidates from the bounded search, "
         "while returning only the top five single-route previews; the global selection reports its local rank. It uses a bounded "
         "64-state search that first minimizes input-polyline contacts across the batch. Optional head_direction_sense and "
@@ -282,7 +318,7 @@ def register_piping_batch_route_plan(server: McpServer, bridge: BridgeClient) ->
         "turns supported by the current fixed ELBO creator. The geometry draft also reports each selected P-point's PCREF "
         "assignment state when available and resolves draft endpoints to their bound native numeric references, without "
         "treating this as proof of connection compatibility. No PIPE/BRAN is created "
-        "and no endpoint is connected. The calculation does not discover model obstacles or inspect filleted arcs, "
-        "pipe diameter clearance, catalogue suitability, or engineering rules; ranked geometry is not a safe-route certification. "
+        "and no endpoint is connected. The calculation does not discover model obstacles or validate actual pipe diameter, "
+        "catalogue suitability, or engineering rules; ranked geometry is not a safe-route certification. "
         "Sequential native reads are not an atomic database snapshot.",
         schema, lambda args: piping_batch_route_plan(bridge, args), read_only=True)

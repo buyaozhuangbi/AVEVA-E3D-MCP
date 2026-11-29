@@ -16,6 +16,9 @@ from uuid import UUID, uuid5
 
 from .bridge import BridgeClient, BridgeError
 from .context_snapshot import context_snapshot
+from .native_read_guard import FaultStoppingBridge
+from .piping_connectivity_snapshot import _stop_native_fault
+from .piping_native_route import _numeric
 from .piping_route_plan import _identity
 from .protocol import McpServer, _schema_matches
 from .config import Settings
@@ -31,16 +34,19 @@ _TASK_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
 _AGENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _OPERATIONS = {"piping_route": "e3d_piping_route_create",
+               "piping_nozzle_connect": "e3d_piping_nozzle_connect",
                "equipment_create": "e3d_create_element",
                "equipment_copy": "e3d_copy_element",
                "element_transform": "e3d_set_transform"}
 _FAILED_TASK_STATUSES = {"failed", "outcome_uncertain", "created_verified_context_changed",
                         "created_verified_context_unverified", "transform_verified_context_changed",
-                        "transform_verified_context_unverified"}
-_COMPLETED_TASK_STATUSES = {"created_verified", "transform_verified"}
+                        "transform_verified_context_unverified", "connected_verified_context_changed",
+                        "connected_verified_context_unverified"}
+_COMPLETED_TASK_STATUSES = {"created_verified", "transform_verified", "connected_verified"}
 _NATIVE_KNOWN_TASK_STATUSES = _COMPLETED_TASK_STATUSES | {
     "created_verified_context_changed", "created_verified_context_unverified",
     "transform_verified_context_changed", "transform_verified_context_unverified",
+    "connected_verified_context_changed", "connected_verified_context_unverified",
 }
 _CONTROLLED = {"dry_run", "expected_revision", "expected_session_id", "expected_bridge_build", "request_id",
                "capture_after", "capture_width", "capture_height"}
@@ -52,8 +58,66 @@ def _need(condition: bool, message: str) -> None:
 
 
 def _verified_status(operation: str, suffix: str = "") -> str:
-    prefix = "transform_verified" if operation == "element_transform" else "created_verified"
+    prefix = ("transform_verified" if operation == "element_transform" else
+              "connected_verified" if operation == "piping_nozzle_connect" else "created_verified")
     return prefix + suffix
+
+
+def _connection_dependencies(operation: str, arguments: dict[str, Any]) -> list[str]:
+    """Validate workflow-only link bindings without inventing or reading DBREFs."""
+    if operation != "piping_nozzle_connect":
+        return []
+    _need(set(arguments) == {"links", "position_tolerance_mm", "direction_tolerance_degrees"},
+          "Connection task arguments require only links and explicit position/direction tolerances")
+    for field, minimum, maximum in (("position_tolerance_mm", 0.01, 1), ("direction_tolerance_degrees", 0, 1)):
+        value = arguments[field]
+        _need(type(value) in (int, float) and minimum <= value <= maximum,
+              f"{field} must be finite and from {minimum} through {maximum}")
+    links = arguments.get("links")
+    _need(isinstance(links, list) and 1 <= len(links) <= 8,
+          "Connection tasks require 1 to 8 links")
+    dependencies: list[str] = []
+    ends: set[tuple[str, str]] = set()
+    nozzles: set[str] = set()
+    branches: set[str] = set()
+    for link in links:
+        _need(isinstance(link, dict) and set(link) <= {
+            "branch_refno", "branch_task_id", "branch_end", "nozzle_refno", "nozzle_task_id"},
+            "Connection links contain unsupported fields")
+        _need(isinstance(link.get("branch_end"), str) and link["branch_end"] in {"head", "tail"},
+              "Connection branch_end must be head or tail")
+        targets: dict[str, str] = {}
+        for role in ("branch", "nozzle"):
+            ref_field, task_field = role + "_refno", role + "_task_id"
+            _need((ref_field in link) != (task_field in link),
+                  f"Each connection link requires exactly one of {ref_field} and {task_field}")
+            if task_field in link:
+                value = link[task_field]
+                _need(isinstance(value, str) and bool(_TASK_ID.fullmatch(value)),
+                      task_field + " is invalid")
+                dependencies.append(value)
+                targets[role] = "task:" + value.casefold()
+            else:
+                targets[role] = _numeric(link[ref_field])
+        end = (targets["branch"], link["branch_end"])
+        _need(end not in ends and targets["nozzle"] not in nozzles,
+              "Each connection BRAN end and NOZZ may be selected only once")
+        ends.add(end)
+        branches.add(targets["branch"])
+        nozzles.add(targets["nozzle"])
+    _need(not branches & nozzles, "A connection output cannot be both BRAN and NOZZ")
+    return dependencies
+
+
+def _typed_outputs(operation: str, result: dict[str, Any]) -> dict[str, str]:
+    """Retain only unique, typed outputs from an already verified write."""
+    rows = result.get("created", []) if operation == "piping_route" else [result.get("element")]
+    outputs: dict[str, str] = {}
+    for kind in ("BRAN", "NOZZ"):
+        matches = [row for row in rows if isinstance(row, dict) and row.get("type") == kind]
+        if len(matches) == 1:
+            outputs[kind] = _numeric(matches[0].get("refno"))
+    return outputs
 
 
 class _NativePreviewError(ValueError):
@@ -71,6 +135,15 @@ def _digest(value: Any) -> str:
                                  ensure_ascii=True, allow_nan=False).encode("utf-8")).hexdigest()
 
 
+def _native_fault_reported(*values: Any) -> bool:
+    for value in values:
+        try:
+            _stop_native_fault(value)
+        except BridgeError:
+            return True
+    return False
+
+
 def _uuid(value: Any, field: str) -> str:
     _need(isinstance(value, str), f"{field} must be a canonical UUID")
     try:
@@ -82,7 +155,10 @@ def _uuid(value: Any, field: str) -> str:
 
 
 def _workflow_context(bridge: BridgeClient) -> dict[str, Any]:
-    snapshot = context_snapshot(bridge, bridge.settings)
+    safe = FaultStoppingBridge(bridge)
+    snapshot = context_snapshot(safe, bridge.settings)
+    if safe.fault is not None:
+        raise safe.fault
     observed = _identity(snapshot)
     _need(observed.get("complete") is True, "Complete ready E3D session/project/MDB/CE context required")
     identity = observed["identity"]
@@ -116,7 +192,7 @@ def _normalize(args: Any, *, execution: bool = False) -> tuple[str, list[dict[st
         _need(type(sequence) is int and 0 <= sequence <= 1000000, f"tasks[{index}].sequence must be an integer from 0 through 1000000")
         operation = raw.get("operation")
         _need(operation in _OPERATIONS,
-              f"tasks[{index}].operation must be piping_route, equipment_create, equipment_copy or element_transform")
+              f"tasks[{index}].operation must be one of {', '.join(_OPERATIONS)}")
         dependencies = raw.get("depends_on", [])
         _need(isinstance(dependencies, list) and len(dependencies) <= MAX_TASKS
               and all(isinstance(item, str) and bool(_TASK_ID.fullmatch(item)) for item in dependencies),
@@ -135,6 +211,8 @@ def _normalize(args: Any, *, execution: bool = False) -> tuple[str, list[dict[st
               "target_task_id is only supported by element_transform tasks")
         _need(operation != "element_transform" or parent_task_id is None and source_task_id is None,
               "element_transform requires target_task_id instead of parent/source task references")
+        _need(operation != "piping_nozzle_connect" or parent_task_id is None and source_task_id is None and target_task_id is None,
+              "Connection tasks use branch_task_id/nozzle_task_id inside links instead of parent/source/target task references")
         arguments = raw.get("arguments")
         _need(isinstance(arguments, dict) and not set(arguments) & _CONTROLLED,
               f"tasks[{index}].arguments must omit execution controls, captures and caller-generated revisions")
@@ -148,6 +226,7 @@ def _normalize(args: Any, *, execution: bool = False) -> tuple[str, list[dict[st
             _need(target_task_id is not None or isinstance(arguments.get("refno"), str)
                   and bool(arguments["refno"].strip()),
                   f"tasks[{index}] element_transform requires refno or target_task_id")
+        _connection_dependencies(operation, arguments)
         rows.append({"task_id": task_id, "agent_id": agent_id, "sequence": sequence,
                      "operation": operation, "depends_on": list(dependencies),
                      "parent_task_id": parent_task_id, "source_task_id": source_task_id,
@@ -157,6 +236,7 @@ def _normalize(args: Any, *, execution: bool = False) -> tuple[str, list[dict[st
     for row in rows:
         implicit = [value for value in (row["parent_task_id"], row["source_task_id"], row["target_task_id"])
                     if value is not None]
+        implicit.extend(_connection_dependencies(row["operation"], row["arguments"]))
         deps = {value.casefold() for value in row["depends_on"]}
         for value in implicit:
             _need(value.casefold() in identifiers, f"Task {row['task_id']} depends on unknown task {value}")
@@ -219,7 +299,7 @@ def _canonical_submission_tasks(workflow_id: str, agent_id: str, raw_tasks: Any)
         seen_sequences.add(sequence)
         operation = row.get("operation")
         _need(operation in _OPERATIONS,
-              f"tasks[{index}].operation must be piping_route, equipment_create, equipment_copy or element_transform")
+              f"tasks[{index}].operation must be one of {', '.join(_OPERATIONS)}")
         dependencies = row.get("depends_on", [])
         _need(isinstance(dependencies, list) and len(dependencies) <= MAX_TASKS
               and all(isinstance(item, str) and bool(_TASK_ID.fullmatch(item)) for item in dependencies),
@@ -242,6 +322,8 @@ def _canonical_submission_tasks(workflow_id: str, agent_id: str, raw_tasks: Any)
               "target_task_id is only supported by element_transform tasks")
         _need(operation != "element_transform" or parent_task_id is None and source_task_id is None,
               "element_transform requires target_task_id instead of parent/source task references")
+        _need(operation != "piping_nozzle_connect" or parent_task_id is None and source_task_id is None and target_task_id is None,
+              "Connection tasks use branch_task_id/nozzle_task_id inside links instead of parent/source/target task references")
         arguments = row.get("arguments")
         _need(isinstance(arguments, dict) and not set(arguments) & _CONTROLLED,
               f"tasks[{index}].arguments must omit execution controls, captures and caller-generated revisions")
@@ -255,13 +337,21 @@ def _canonical_submission_tasks(workflow_id: str, agent_id: str, raw_tasks: Any)
             _need(target_task_id is not None or isinstance(arguments.get("refno"), str)
                   and bool(arguments["refno"].strip()),
                   f"tasks[{index}] element_transform requires refno or target_task_id")
+        connection_dependencies = _connection_dependencies(operation, arguments)
+        _need(task_id.casefold() not in {value.casefold() for value in connection_dependencies},
+              f"Task {task_id} cannot depend on itself")
         # Run the ordinary task contract without resolving dependencies that
         # may arrive from another agent later.
         local = {key: value for key, value in row.items()
                  if key not in {"depends_on", "parent_task_id", "source_task_id", "target_task_id"}}
         if operation == "element_transform" and target_task_id is not None:
             local["arguments"] = {**arguments, "refno": "=1/1"}
-        _normalize({"workflow_id": workflow_id, "tasks": [local]})
+        if not connection_dependencies:
+            _normalize({"workflow_id": workflow_id, "tasks": [local]})
+        else:
+            # Cross-Agent connection outputs do not exist yet. The link shape
+            # was checked above; resolve the complete graph only when sealing.
+            _digest(local)
         rows.append({"task_id": task_id, "agent_id": agent_id, "sequence": sequence,
                      "operation": operation, "depends_on": list(dependencies),
                      "parent_task_id": parent_task_id, "source_task_id": source_task_id,
@@ -406,7 +496,8 @@ class ModelingTeamCoordinator:
             "conflicts": conflicts}
         return _digest(material)
 
-    def _arguments(self, row: dict[str, Any], refs: dict[str, str] | None = None) -> dict[str, Any]:
+    def _arguments(self, row: dict[str, Any], refs: dict[str, str] | None = None,
+                   typed_refs: dict[str, dict[str, str]] | None = None) -> dict[str, Any]:
         arguments = deepcopy(row["arguments"])
         refs = refs or {}
         if row["parent_task_id"] is not None:
@@ -421,6 +512,15 @@ class ModelingTeamCoordinator:
             target_key = row["target_task_id"].casefold()
             _need(target_key in refs, f"Target task {row['target_task_id']} has no verified output REF")
             arguments["refno"] = refs[target_key]
+        if row["operation"] == "piping_nozzle_connect":
+            for link in arguments["links"]:
+                for role, expected_type in (("branch", "BRAN"), ("nozzle", "NOZZ")):
+                    task_id = link.pop(role + "_task_id", None)
+                    if task_id is not None:
+                        output = (typed_refs or {}).get(task_id.casefold(), {})
+                        _need(expected_type in output,
+                              f"Connection task {task_id} has no unique verified {expected_type} output REF")
+                        link[role + "_refno"] = output[expected_type]
         return arguments
 
     def _handler(self, row: dict[str, Any]) -> tuple[str, Any, dict[str, Any]]:
@@ -430,20 +530,29 @@ class ModelingTeamCoordinator:
         definition, handler = registered
         return name, handler, definition["inputSchema"]
 
-    def _preview(self, row: dict[str, Any], refs: dict[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _preview(self, row: dict[str, Any], refs: dict[str, str] | None = None,
+                 typed_refs: dict[str, dict[str, str]] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         name, handler, schema = self._handler(row)
-        arguments = self._arguments(row, refs)
+        arguments = self._arguments(row, refs, typed_refs)
         arguments["dry_run"] = True
         _need(_schema_matches(arguments, schema), f"Task {row['task_id']} does not satisfy {name} inputSchema")
         reply = handler(arguments)
+        _stop_native_fault(reply)
         try:
             _need(isinstance(reply, dict) and reply.get("ok") is True and reply.get("version") == "E3D21"
                   and isinstance(reply.get("result"), dict), f"Task {row['task_id']} native preview envelope is unavailable")
             result = reply["result"]
-            if row["operation"] == "piping_route":
+            if row["operation"] in {"piping_route", "piping_nozzle_connect"}:
                 _need(result.get("success") is True and result.get("status") == "prepared"
                       and isinstance(result.get("revision"), str) and _SHA.fullmatch(result["revision"]),
-                      f"Task {row['task_id']} native route preview failed")
+                      f"Task {row['task_id']} native route/connection preview failed")
+                if row["operation"] == "piping_nozzle_connect":
+                    _need(result.get("dry_run") is True
+                          and result.get("execution_attempted") is False
+                          and isinstance(result.get("plan_revision"), str) and _SHA.fullmatch(result["plan_revision"])
+                          and result.get("expected_session_id")
+                          and result.get("preflight", {}).get("context", {}).get("session_id") == result["expected_session_id"],
+                          f"Task {row['task_id']} native connection preview guards are unavailable")
             elif row["operation"] == "element_transform":
                 _need(result.get("success") is True and result.get("dry_run") is True
                       and isinstance(result.get("revision"), str) and _SHA.fullmatch(result["revision"])
@@ -560,6 +669,7 @@ class ModelingTeamCoordinator:
         workflow_revision = self._workflow_revision(workflow_id, tasks, identity, conflicts)
         outputs: list[dict[str, Any]] = []
         unavailable = False
+        native_fault_stopped = False
         for row in tasks:
             base = {key: row[key] for key in ("task_id", "agent_id", "sequence", "operation", "depends_on",
                                                 "parent_task_id", "source_task_id", "target_task_id")}
@@ -568,10 +678,11 @@ class ModelingTeamCoordinator:
                 continue
             unresolved = [dep for dep in row["dependency_keys"] if not any(item["task_id"].casefold() == dep and item["status"] == "ready" for item in outputs)]
             if (row["parent_task_id"] is not None or row["source_task_id"] is not None
-                    or row["target_task_id"] is not None or unresolved):
+                    or row["target_task_id"] is not None
+                    or _connection_dependencies(row["operation"], row["arguments"]) or unresolved):
                 outputs.append({**base, "status": "deferred_dependency_preview",
                                 "dependencies": sorted(row["dependency_keys"]),
-                                "reason": "The dependent native parent/source/target REF does not exist until its prerequisite is executed."})
+                                "reason": "The dependent native parent/source/target or typed connection REF does not exist until its prerequisite is executed."})
                 continue
             if unavailable:
                 outputs.append({**base, "status": "not_previewed_after_failure"})
@@ -581,14 +692,17 @@ class ModelingTeamCoordinator:
                 outputs.append({**base, "status": "ready", "native_preview": preview})
             except Exception as exc:
                 unavailable = True
+                native_fault_stopped = _native_fault_reported(
+                    getattr(exc, "diagnostics", None), getattr(exc, "native_preview", None))
                 outputs.append({**base, "status": "blocked", "error": str(exc)[:1024],
-                                "native_preview": deepcopy(getattr(exc, "native_preview", None))})
-        after = _workflow_context(self.bridge)
+                                "native_preview": deepcopy(getattr(exc, "native_preview", None)),
+                                "diagnostics": deepcopy(getattr(exc, "diagnostics", None))})
+        after = None if native_fault_stopped else _workflow_context(self.bridge)
         stable = identity == after
         if not stable:
             for output in outputs:
                 if output["status"] == "ready":
-                    output["status"] = "context_changed"
+                    output["status"] = "context_unverified" if after is None else "context_changed"
         ready = not conflicts and stable and all(row["status"] in {"ready", "deferred_dependency_preview"} for row in outputs)
         return {"ok": True, "version": "E3D21", "result": {
             "operation": "modeling_team_plan", "status": "ready" if ready else "blocked",
@@ -596,8 +710,9 @@ class ModelingTeamCoordinator:
             "workflow_id": workflow_id, "workflow_revision": workflow_revision,
             "expected_session_id": identity["session_id"], "expected_bridge_build": identity["bridge_build"],
             "context": identity, "context_stable": stable, "agent_count": len({row["agent_id"] for row in tasks}),
+            "native_fault_stopped": native_fault_stopped,
             "task_count": len(tasks), "ordered_tasks": outputs, "conflicts": conflicts,
-            "execution_contract": "Submit the identical workflow_id/tasks with the returned revision and context guards. The executor refreshes each exact native preview immediately before its one write, serializes every task in dependency/sequence order, verifies its native receipt/readback, and stops on the first failure or uncertain result. A dependent create/copy/transform is previewed only after its parent/source/target REF is verified.",
+            "execution_contract": "Submit the identical workflow_id/tasks with the returned revision and context guards. The executor refreshes each exact native preview immediately before its one write, serializes every task in dependency/sequence order, verifies its native receipt/readback, and stops on the first failure or uncertain result. Dependent creates/copies/transforms/connections are previewed only after their required typed output REFs are verified. Connection recovery requests use the dedicated reciprocal-reference verifier, never the OPEN-route verifier.",
             "scope": "Agent identities and proposals are caller-supplied data, not authenticated principals. The in-process writer lock covers this coordinator instance only; it is not a cross-MCP-process E3D lease or database transaction. Other clients can still race and E3D may reject a busy native callback. Spatial clashes, engineering suitability and full transaction rollback are not certified."
         }}
 
@@ -689,6 +804,7 @@ class ModelingTeamCoordinator:
         receipts: list[dict[str, Any]] = []
         execution_attempted = False
         revision: str | None = None
+        native_fault_stopped = False
         try:
             with self._execution_lock:
                 _need(not conflicts, "Workflow contains sibling name conflicts; resolve them before execution")
@@ -701,6 +817,7 @@ class ModelingTeamCoordinator:
                 _need(revision == args.get("expected_workflow_revision"),
                       "Workflow inputs or current E3D context changed after planning; nothing submitted")
                 refs: dict[str, str] = {}
+                typed_refs: dict[str, dict[str, str]] = {}
                 ce = identity["current_element"]
                 stopped = False
                 for row in tasks:
@@ -718,28 +835,43 @@ class ModelingTeamCoordinator:
                     verified_refno: str | None = None
                     task_reply: dict[str, Any] | None = None
                     task_request_id: str | None = None
+                    recovery: dict[str, Any] = {}
                     try:
                         current = _workflow_context(self.bridge)
                         _need(all(current.get(key) == identity.get(key) for key in ("version", "session_id", "bridge_build", "project", "mdb"))
                               and current.get("current_element") == ce,
                               "E3D context changed before this task; remaining workflow stopped")
-                        arguments, preview = self._preview(row, refs)
+                        arguments, preview = (self._preview(row, refs, typed_refs)
+                            if row["operation"] == "piping_nozzle_connect" else self._preview(row, refs))
                         native = preview["result"]
                         execution = deepcopy(arguments)
                         execution["dry_run"] = False
                         execution["expected_revision"] = native["revision"]
-                        if row["operation"] == "piping_route":
+                        if row["operation"] in {"piping_route", "piping_nozzle_connect"}:
                             execution["expected_session_id"] = current["session_id"]
                             execution["request_id"] = str(uuid5(UUID(workflow_id), row["task_id"].casefold()))
                             task_request_id = execution["request_id"]
+                        if row["operation"] == "piping_nozzle_connect":
+                            preview_context = native["preflight"]["context"]
+                            _need(all(preview_context.get(key) == current.get(key) for key in (
+                                "version", "session_id", "bridge_build", "project", "mdb", "current_element")),
+                                "Native connection preview context differs from the guarded workflow context")
+                            recovery = {"verification_request": {
+                                "tool": "e3d_piping_nozzle_connection_verify", "arguments": {
+                                    **{key: deepcopy(value) for key, value in arguments.items() if key != "dry_run"},
+                                    "expected_session_id": current["session_id"],
+                                    "expected_plan_revision": native["plan_revision"]}},
+                                "pml_script_status_request": {"tool": "e3d_pml_script_status", "arguments": {
+                                    "request_id": task_request_id, "expected_session_id": current["session_id"]}}}
                         _need(_schema_matches(execution, self._handler(row)[2]),
                               f"Task {row['task_id']} execution payload does not satisfy its native schema")
                         task_attempted = execution_attempted = True
                         receipts[-1].update({"execution_attempted": True, "native_write_state": "awaiting_receipt",
                                              "request_id": task_request_id,
-                                             "expected_revision": native["revision"], "preview": preview})
+                                             "expected_revision": native["revision"], "preview": preview, **recovery})
                         self._publish_progress(workflow_id, revision, receipts, len(tasks), row["task_id"], execution_attempted)
                         task_reply = self._handler(row)[1](execution)
+                        _stop_native_fault(task_reply)
                         valid_envelope = (isinstance(task_reply, dict) and task_reply.get("ok") is True
                                           and task_reply.get("version") == "E3D21"
                                           and isinstance(task_reply.get("result"), dict))
@@ -757,6 +889,20 @@ class ModelingTeamCoordinator:
                                   f"Task {row['task_id']} route creation/readback failed")
                             refno = result["created"][0]["refno"]
                             ce_after = result.get("readback", {}).get("context", {}).get("current_element")
+                        elif row["operation"] == "piping_nozzle_connect":
+                            _need(result.get("success") is True and result.get("status") == "connected_verified"
+                                  and result.get("readback_verified") is True
+                                  and result.get("execution_attempted") is True
+                                  and result.get("outcome_uncertain") is False
+                                  and result.get("plan_revision") == native["plan_revision"],
+                                  f"Task {row['task_id']} reciprocal nozzle connection readback failed")
+                            # A link batch can touch several BRANs and creates no
+                            # output element. Its receipt does not certify the
+                            # preceding open route after CONNECT's side effects.
+                            refno = None
+                            ce_after = result.get("readback", {}).get("context", {}).get("current_element")
+                            _need(ce_after == arguments["links"][-1]["branch_refno"],
+                                  "Native connection readback CE differs from the last explicitly selected BRAN")
                         elif row["operation"] == "element_transform":
                             notification = result.get("notification_update")
                             element = result.get("element")
@@ -784,7 +930,8 @@ class ModelingTeamCoordinator:
                                       f"Task {row['task_id']} copied subtree identity/geometry was not verified")
                             refno = element["refno"]
                             ce_after = result.get("ce_after")
-                        _need(isinstance(ce_after, str) and (row["operation"] == "piping_route" or ce_after == current["current_element"]),
+                        _need(isinstance(ce_after, str) and (row["operation"] in {"piping_route", "piping_nozzle_connect"}
+                              or ce_after == current["current_element"]),
                               f"Task {row['task_id']} changed CE unexpectedly; remaining workflow stopped")
                         task_verified = True
                         verified_refno = refno
@@ -796,24 +943,31 @@ class ModelingTeamCoordinator:
                                 for key in ("version", "session_id", "bridge_build", "project", "mdb"))):
                             raise _WorkflowContextChanged(
                                 "E3D context changed after this task; remaining workflow stopped")
-                        refs[row["task_id"].casefold()] = refno
+                        if refno is not None:
+                            refs[row["task_id"].casefold()] = refno
+                            typed_refs[row["task_id"].casefold()] = _typed_outputs(row["operation"], result)
                         receipts[-1] = {**task, "status": _verified_status(row["operation"]), "output_refno": refno,
                                         "execution_attempted": True, "expected_revision": native["revision"],
                                         "native_write_state": "verified", "preview": preview,
-                                        "native_receipt": task_reply}
+                                        "request_id": task_request_id, "native_receipt": task_reply, **recovery}
                         ce = after["current_element"]
                         self._publish_progress(workflow_id, revision, receipts, len(tasks), None, execution_attempted)
                     except Exception as exc:
+                        native_fault_stopped = _native_fault_reported(getattr(exc, "diagnostics", None), task_reply,
+                            getattr(exc, "native_preview", None))
                         native = task_reply.get("result") if isinstance(task_reply, dict) else None
                         native_error = native if isinstance(native, dict) else task_reply
                         valid_envelope = (isinstance(task_reply, dict) and task_reply.get("ok") is True
                                           and task_reply.get("version") == "E3D21"
                                           and isinstance(task_reply.get("result"), dict))
                         outcome_uncertain = bool(task_attempted and (not valid_envelope
+                            or native_fault_stopped
                             or getattr(exc, "outcome_uncertain", False)
                             or getattr(exc, "transport_error", False) or getattr(exc, "response_invalid", False)
                             or isinstance(native_error, dict) and (native_error.get("outcome_uncertain") is True
                                 or native_error.get("creation_result_unknown") is True or native_error.get("status") == "outcome_uncertain"
+                                or row["operation"] == "piping_nozzle_connect"
+                                    and native_error.get("residual_state_unknown") is True
                                 or row["operation"] == "element_transform" and native_error.get("write_applied") is True
                                     and native_error.get("readback_verified") is not True)))
                         diagnostics = getattr(exc, "diagnostics", None)
@@ -826,7 +980,7 @@ class ModelingTeamCoordinator:
                             "native_write_state": "verified_context_" + verified_context_state if task_verified else "outcome_uncertain" if outcome_uncertain else "failed" if task_attempted else "not_dispatched",
                             "retry_safe": not task_attempted, "error": str(exc)[:2048], "diagnostics": diagnostics,
                             "preview": deepcopy(getattr(exc, "native_preview", None)),
-                            "native_receipt": task_reply}
+                            "native_receipt": task_reply, **recovery}
                         stopped = True
                         self._publish_progress(workflow_id, revision, receipts, len(tasks), None, execution_attempted)
                 complete = len(receipts) == len(tasks) and all(row.get("status") in _COMPLETED_TASK_STATUSES for row in receipts)
@@ -836,6 +990,8 @@ class ModelingTeamCoordinator:
                           if any(row.get("native_write_state") == "verified_context_unverified" for row in receipts)
                           else "preflight_rejected" if not execution_attempted else "partial_failure")
                 try:
+                    _need(not native_fault_stopped,
+                          "Native database fault stopped this workflow; no final context read was attempted")
                     final_context = _workflow_context(self.bridge)
                     context_read_error = None
                     final_context_matches_expected = (final_context.get("current_element") == ce and all(
@@ -863,10 +1019,13 @@ class ModelingTeamCoordinator:
                     "task_count": len(tasks), "completed_count": sum(row.get("status") in _COMPLETED_TASK_STATUSES for row in receipts),
                     "failed_count": sum(row.get("status") in _FAILED_TASK_STATUSES for row in receipts),
                     "task_receipts": receipts, "final_context": final_context, "final_context_error": context_read_error,
+                    "native_fault_stopped": native_fault_stopped,
                     "final_context_matches_expected": final_context_matches_expected,
                     "scope": "One in-process coordinator serializes tasks and stops at the first failed/uncertain task. Completed earlier writes are retained; no automatic rollback, replay, save, clash check or cross-process lease."}}
         except Exception as exc:
             post_write_failure = execution_attempted
+            diagnostics = deepcopy(getattr(exc, "diagnostics", None))
+            native_fault_stopped = native_fault_stopped or _native_fault_reported(diagnostics)
             final = {"ok": False, "version": "E3D21", "result": {"operation": "modeling_team_execute",
                 "status": "workflow_uncertain" if post_write_failure else "preflight_rejected", "success": False,
                 "workflow_id": workflow_id, "workflow_revision": revision, "synchronous_native_writes": True,
@@ -878,6 +1037,8 @@ class ModelingTeamCoordinator:
                 "task_count": len(tasks), "completed_count": sum(row.get("status") in _COMPLETED_TASK_STATUSES for row in receipts),
                 "failed_count": sum(row.get("status") in _FAILED_TASK_STATUSES for row in receipts),
                 "task_receipts": receipts,
+                "native_fault_stopped": native_fault_stopped,
+                "diagnostics": diagnostics,
                 "errors": [{"type": type(exc).__name__, "message": str(exc)[:2048]}],
                 "retry_safe": False if post_write_failure else None}}
         except BaseException as exc:
@@ -984,14 +1145,14 @@ def register_modeling_team(server: McpServer, bridge: BridgeClient, settings: Se
         "source_task_id": {"type": "string", "pattern": r"^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
         "target_task_id": {"type": "string", "pattern": r"^[A-Za-z][A-Za-z0-9_-]{0,31}$",
                             "description": "For element_transform, identify an earlier workflow task whose verified output REF is the target. Otherwise put an existing explicit REF in arguments.refno."},
-        "arguments": {"type": "object"}},
+        "arguments": {"type": "object", "description": "Native tool arguments without execution controls. For piping_nozzle_connect, each links item accepts branch_refno or branch_task_id (an earlier unique verified BRAN output), branch_end=head|tail, and nozzle_refno or nozzle_task_id (an earlier unique verified NOZZ output). Task bindings imply dependencies and are resolved only at execution; no REF is guessed."}},
         "required": ["task_id", "agent_id", "sequence", "operation", "arguments"], "additionalProperties": False}
     common = {"workflow_id": {"type": "string", "format": "uuid"},
               "tasks": {"type": "array", "minItems": 1, "maxItems": MAX_TASKS, "items": task_schema}}
     submission_task_schema = deepcopy(task_schema)
     submission_task_schema["required"].remove("agent_id")
     server.add_tool(SUBMIT_TOOL,
-        "Collect one data-only proposal from an Agent in this MCP process without contacting E3D. Tasks support piping_route, equipment_create, equipment_copy and guarded element_transform; transform writes use a fresh native expected_revision at execution. Requires workflow_id, "
+        "Collect one data-only proposal from an Agent in this MCP process without contacting E3D. Tasks support piping_route, piping_nozzle_connect, equipment_create, equipment_copy and guarded element_transform; writes use a fresh native expected_revision at execution. Connection links may bind branch_task_id/nozzle_task_id to unique verified typed outputs of earlier tasks. Requires workflow_id, "
         "agent_id, a canonical submission_id UUID and 1 to 16 tasks; task agent_id may be omitted and is supplied by the "
         "outer label. One immutable submission per Agent per workflow; exact duplicate submissions are idempotent, "
         "including after sealing. Different content or submission IDs for that Agent are rejected. Other Agent dependencies "
@@ -1012,12 +1173,12 @@ def register_modeling_team(server: McpServer, bridge: BridgeClient, settings: Se
         "required": ["agent_ids"], "additionalProperties": False}}
     server.add_tool(PLAN_TOOL,
         "Validate and merge up to 16 caller-supplied data-only proposals from route/equipment Agents into a deterministic, dependency-checked "
-        "workflow. Supports e3d_piping_route_create, e3d_create_element, e3d_copy_element and guarded e3d_set_transform tasks; arbitrary PML "
+        "workflow. Supports e3d_piping_route_create, e3d_piping_nozzle_connect, e3d_create_element, e3d_copy_element and guarded e3d_set_transform tasks; arbitrary PML "
         "is excluded. Every transform preview supplies the native expected_revision token that the workflow uses for its immediate guarded write. "
         "Preview calls each available exact native dry_run, retains blocked native_preview receipts for diagnosis, "
         "detects dependency cycles and sibling-name collisions, "
         "and emits a workflow_revision bound to session/build/project/MDB/CE and all task arguments. Use parent_task_id/source_task_id/target_task_id "
-        "for a parent/source/transform target created earlier in the same workflow; such previews are explicitly deferred. Assign each task a "
+        "for a parent/source/transform target created earlier in the same workflow. Connection links instead use branch_task_id/nozzle_task_id for typed BRAN/NOZZ outputs; such previews are explicitly deferred. Assign each task a "
         "unique sequence to make completion order deterministic. This tool does not start or authenticate Agents; agent_id is a caller-supplied label. "
         "Accepts either the legacy tasks bundle or seal={agent_ids:[...]} for proposals collected with e3d_modeling_team_submit, "
         "never both. Seal requires the exact submitted Agent roster; missing/unexpected Agents leave collection open without "
@@ -1037,13 +1198,13 @@ def register_modeling_team(server: McpServer, bridge: BridgeClient, settings: Se
         "Requires the plan's workflow_id, workflow_revision and expected session/build, plus command permission. "
         "For sealed proposals supply expected_proposal_revision and omit tasks; the executor uses the immutable stored bundle. "
         "For legacy plans supply the identical tasks and omit expected_proposal_revision. The two modes cannot be mixed. "
-        "Each task obtains a fresh exact native preview immediately before its sole create/copy/route/transform call, so shared-parent and target revisions "
+        "Each task obtains a fresh exact native preview immediately before its sole create/copy/route/transform/connection call, so shared-parent and target revisions "
         "are refreshed after prior writes. Transform writes pass that preview's native expected_revision and require verified setter, Command.Update, frame identity and readback evidence. Tasks run in dependency/sequence order; parent/source/target references are resolved only from a "
-        "verified earlier output DBREF. Every native receipt/readback and context boundary is checked before continuing. A failure or "
+        "verified earlier output DBREF. Connection links bind only unique verified BRAN/NOZZ outputs, pass a deterministic request UUID and session/revision guards, and retain dedicated connection verification and PML status requests for recovery without replay. CONNECT may change HSTU/implicit TUBI; connected_verified certifies reciprocal endpoints, not the full route geometry or engineering compatibility. Every native receipt/readback and context boundary is checked before continuing. A failure or "
         "uncertain outcome stops dependent and later tasks; completed writes remain, with no automatic rollback or retry. Reusing a "
         "workflow_id returns its original receipt and does not replay. The Python writer lock is process-local; other MCP processes can "
         "still race, and E3D's native busy gate may reject a callback. This is not a cross-process lease or transaction. No automatic "
-        "connect, save or clash check; does not certify engineering suitability.",
+        "save or clash check; connections require an explicit piping_nozzle_connect task and do not certify engineering suitability.",
         {"type": "object", "properties": execute_properties,
          "required": ["workflow_id", "expected_session_id", "expected_bridge_build", "expected_workflow_revision"],
          "oneOf": [{"required": ["tasks"]}, {"required": ["expected_proposal_revision"]}],

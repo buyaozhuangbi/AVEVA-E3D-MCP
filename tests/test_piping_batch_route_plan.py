@@ -302,6 +302,25 @@ def test_explicit_obstacle_constraints_reach_optimizer_and_keep_native_reads_gro
     assert result["optimization"]["routes"][0]["native_route_create_geometry"]["model_write_authorized"] is False
 
 
+def test_explicit_pipe_outer_radius_reaches_optimizer_and_is_not_inferred_from_bore():
+    args = {**deepcopy(ARGS), "obstacles_world_mm": [
+        {"min": [400, -100, -100], "max": [600, 1100, 100]}],
+        "clearance_mm": 25, "pipe_outer_radius_mm": 65}
+    result, calls = run(args)
+    report = result["optimization"]["supplied_obstacle_filter"]
+    assert result["complete"] is True and result["optimization_complete"] is True
+    assert len(calls) == 2
+    assert report["pipe_outer_radius_mm"] == 65
+    assert report["obstacle_padding_mm"] == 90
+    assert report["expanded_obstacles_world_mm"] == [
+        {"min": [310, -190, -190], "max": [690, 1190, 190]}]
+    assert report["filleted_arcs_checked"] is True
+    assert report["caller_pipe_envelope_checked"] is True
+    assert report["pipe_outside_diameter_checked"] is False
+    assert report["model_obstacles_read"] is False
+    assert result["optimization"]["routes"][0]["selected"]["obstacle_check"]["status"] == "input_polyline_and_filleted_arcs_clear"
+
+
 @pytest.mark.parametrize("optional", [
     {"obstacles_world_mm": None},
     {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [0, 1, 1]}]},
@@ -310,6 +329,10 @@ def test_explicit_obstacle_constraints_reach_optimizer_and_keep_native_reads_gro
     {"clearance_mm": 10},
     {"obstacles_world_mm": [], "clearance_mm": 10},
     {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, 1]}], "clearance_mm": True},
+    {"pipe_outer_radius_mm": 10},
+    {"obstacles_world_mm": [], "pipe_outer_radius_mm": 0},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, 1]}], "pipe_outer_radius_mm": True},
+    {"obstacles_world_mm": [{"min": [0, 0, 0], "max": [1, 1, 1]}], "pipe_outer_radius_mm": float("nan")},
 ])
 def test_invalid_obstacle_request_fails_before_reading_native_endpoints(optional):
     with patch("aveva_e3d_mcp.piping_batch_route_plan.context_snapshot") as read:
@@ -329,6 +352,10 @@ def test_registered_schema_accepts_optional_obstacle_boxes_without_requiring_the
         {"min": [100, 100, 100], "max": [200, 200, 200], "pml": "bad"}]}, schema)
     assert not _schema_matches({**ARGS, "clearance_mm": 25}, schema)
     assert not _schema_matches({**ARGS, "obstacles_world_mm": [], "clearance_mm": 25}, schema)
+    assert _schema_matches({**ARGS, "obstacles_world_mm": [
+        {"min": [100, 100, 100], "max": [200, 200, 200]}], "pipe_outer_radius_mm": 65}, schema)
+    assert not _schema_matches({**ARGS, "pipe_outer_radius_mm": 65}, schema)
+    assert not _schema_matches({**ARGS, "obstacles_world_mm": [], "pipe_outer_radius_mm": 65}, schema)
 
 
 @pytest.mark.parametrize("as_exception", [False, True])
@@ -347,6 +374,44 @@ def test_native_fault_stops_remaining_endpoints_context_reads_and_optimization(a
     points.assert_called_once()
 
 
+@pytest.mark.parametrize("stage", ["health_before", "project", "health_after", "final_project"])
+@pytest.mark.parametrize("as_exception", [False, True])
+def test_compound_context_fault_latches_before_later_bridge_reads(stage, as_exception):
+    from test_context_snapshot import healthy, project
+
+    healthy_value = healthy()
+    healthy_value.update(session_id="session", bridge_build="build")
+    project_value = project()
+    project_value["project"]["current_element"] = "=1/44"
+    fault = {"ok": False, "version": "E3D21", "result": {
+        "native_database_fault": {"has_fault": True}}}
+    target = {"health_before": 0, "project": 1, "health_after": 2, "final_project": 4}[stage]
+    events = []
+
+    def read(method, value):
+        events.append(method)
+        if len(events) - 1 == target:
+            if as_exception:
+                raise BridgeError("native fault", diagnostics=fault)
+            return deepcopy(fault)
+        return deepcopy(value)
+
+    with patch.object(BridgeClient, "health", side_effect=lambda: read("health", healthy_value)), \
+         patch.object(BridgeClient, "project", side_effect=lambda: read("project", project_value)), \
+         patch.object(BridgeClient, "connection_points", side_effect=lambda ref, wrt, nums, **kw: point_reply(ref, kw["expected_type"], nums)) as points:
+        result = piping_batch_route_plan(BridgeClient(SETTINGS), deepcopy(ARGS))["result"]
+    assert len(events) == target + 1
+    assert result["status"] == "native_fault_stopped"
+    assert result["complete"] is False and result["optimization"] is None
+    assert result["bridge_diagnostics"] == fault
+    if stage == "final_project":
+        assert points.call_count == 2
+        assert len(result["endpoint_reads"]) == 2
+        assert all(row["response"]["ok"] for row in result["endpoint_reads"])
+    else:
+        points.assert_not_called()
+
+
 def test_nozzle_connection_handoff_requires_native_p1_and_matching_head_tail_senses():
     args = deepcopy(ARGS)
     args["endpoints"][1]["point_number"] = 1
@@ -360,6 +425,9 @@ def test_nozzle_connection_handoff_requires_native_p1_and_matching_head_tail_sen
         {"branch_end": "head", "nozzle_refno": "=1/10"},
         {"branch_end": "tail", "nozzle_refno": "=1/20"}]
     assert all("branch_refno" not in row for row in handoff["link_templates"])
+    assert handoff["modeling_team"]["operation"] == "piping_nozzle_connect"
+    assert handoff["modeling_team"]["branch_binding_field"] == "arguments.links[].branch_task_id"
+    assert handoff["modeling_team"]["model_write_authorized"] is False
     unsupported, _ = run()
     handoff = unsupported["optimization"]["routes"][0]["native_route_create_geometry"]["nozzle_connect_handoff"]
     assert handoff["status"] == "selected_geometry_not_supported_by_nozzle_connector"

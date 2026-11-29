@@ -29,7 +29,7 @@ _BATCH_FIELDS = {
     "routes", "bend_radius_mm", "minimum_straight_mm", "position_tolerance_mm",
     "direction_tolerance_degrees",
 }
-_BATCH_OPTIONAL_FIELDS = {"obstacles_world_mm", "clearance_mm"}
+_BATCH_OPTIONAL_FIELDS = {"obstacles_world_mm", "clearance_mm", "pipe_outer_radius_mm"}
 _ROUTE_REQUIRED = {"route_id", "head_endpoint_index", "tail_endpoint_index"}
 _ROUTE_OVERRIDES = {"bend_radius_mm", "minimum_straight_mm", "position_tolerance_mm", "direction_tolerance_degrees"}
 _ROUTE_DIRECTION_SENSES = ("head_direction_sense", "tail_direction_sense")
@@ -51,7 +51,7 @@ def validate_batch_routes(raw: Any, endpoint_count: int) -> dict[str, Any]:
     if (not isinstance(raw, dict) or not _BATCH_FIELDS <= set(raw)
             or set(raw) - _BATCH_FIELDS - _BATCH_OPTIONAL_FIELDS):
         raise ValueError("batch route request requires " + ", ".join(sorted(_BATCH_FIELDS))
-                         + "; only obstacles_world_mm and clearance_mm are optional")
+                         + "; only obstacles_world_mm, clearance_mm and pipe_outer_radius_mm are optional")
     routes = raw["routes"]
     if not isinstance(routes, list) or not 1 <= len(routes) <= MAX_BATCH_ROUTES:
         raise ValueError(f"routes must contain 1 to {MAX_BATCH_ROUTES} head/tail pairs")
@@ -66,9 +66,12 @@ def validate_batch_routes(raw: Any, endpoint_count: int) -> dict[str, Any]:
         obstacles = raw.get("obstacles_world_mm", [])
         if not isinstance(obstacles, list) or len(obstacles) > MAX_OBSTACLES:
             raise ValueError(f"obstacles_world_mm must contain at most {MAX_OBSTACLES} WORLD AABBs")
-        if "clearance_mm" in raw and not obstacles:
-            raise ValueError("clearance_mm requires nonempty obstacles_world_mm")
+        for key in ("clearance_mm", "pipe_outer_radius_mm"):
+            if key in raw and not obstacles:
+                raise ValueError(f"{key} requires nonempty obstacles_world_mm")
         clearance = _finite(raw.get("clearance_mm", 0), "clearance_mm", 0, 1_000_000)
+        outer_radius = _finite(raw.get("pipe_outer_radius_mm", 0), "pipe_outer_radius_mm", 0, 1_000_000)
+        padding = clearance + outer_radius
         normalized_obstacles = []
         for index, box in enumerate(obstacles):
             if not isinstance(box, dict) or set(box) != {"min", "max"}:
@@ -81,11 +84,13 @@ def validate_batch_routes(raw: Any, endpoint_count: int) -> dict[str, Any]:
                                                -MAX_COORDINATE_MM, MAX_COORDINATE_MM) for value in box[key]]
             if any(a >= b for a, b in zip(normalized_box["min"], normalized_box["max"])):
                 raise ValueError(f"obstacles_world_mm[{index}] requires min < max on every axis")
-            if any(value - clearance < -MAX_COORDINATE_MM for value in normalized_box["min"]) or any(
-                    value + clearance > MAX_COORDINATE_MM for value in normalized_box["max"]):
-                raise ValueError(f"obstacles_world_mm[{index}] expanded by clearance_mm exceeds the WORLD coordinate bound")
+            if any(value - padding < -MAX_COORDINATE_MM for value in normalized_box["min"]) or any(
+                    value + padding > MAX_COORDINATE_MM for value in normalized_box["max"]):
+                raise ValueError(f"obstacles_world_mm[{index}] expanded by clearance_mm + pipe_outer_radius_mm exceeds the WORLD coordinate bound")
             normalized_obstacles.append(normalized_box)
         result.update(obstacles_world_mm=normalized_obstacles, clearance_mm=clearance)
+        if "pipe_outer_radius_mm" in raw:
+            result["pipe_outer_radius_mm"] = outer_radius
     seen_ids: set[str] = set()
     seen_endpoints: set[int] = set()
     for index, route in enumerate(routes):
@@ -207,6 +212,61 @@ def _polyline_obstacle_contact(vertices: list[list[float]], boxes: list[dict[str
     return None
 
 
+def _arc_box_contact(bend: dict[str, Any], box: dict[str, list[float]]) -> bool:
+    """Analytic closed circular-arc / closed AABB test, including tangencies.
+
+    The planner supplies the orthonormal radial basis and a sweep of at most
+    90 degrees. Each coordinate is c + a*cos(t) + b*sin(t). Its roots against
+    the six box planes partition the sweep into intervals on which every
+    inside/outside predicate is constant. Check those roots and one interior
+    point per interval, rather than sampling chords that can miss thin boxes.
+    A small ULP-based box expansion makes numeric boundary cases conservative.
+    """
+    center, radius = bend["center_world_mm"], bend["radius_mm"]
+    sweep = bend["sweep_radians"]
+    cosine = [radius * value for value in bend["radial_x_world"]]
+    sine = [radius * value for value in bend["radial_y_world"]]
+    scale = max(radius, *(abs(value) for point in (center, box["min"], box["max"]) for value in point))
+    epsilon = max(1e-9, 64 * math.ulp(scale))
+    lower = [value - epsilon for value in box["min"]]
+    upper = [value + epsilon for value in box["max"]]
+    parameters = [0.0, sweep]
+    for axis, (a, b) in enumerate(zip(cosine, sine)):
+        amplitude = math.hypot(a, b)
+        if amplitude == 0:
+            if not lower[axis] <= center[axis] <= upper[axis]:
+                return False
+            continue
+        phase = math.atan2(b, a)
+        for bound in (lower[axis], upper[axis]):
+            ratio = (bound - center[axis]) / amplitude
+            if not -1 <= ratio <= 1:
+                continue
+            offset = math.acos(ratio)
+            for base in (phase - offset, phase + offset):
+                for turn in range(math.ceil(-base / math.tau), math.floor((sweep - base) / math.tau) + 1):
+                    parameters.append(max(0.0, min(sweep, base + turn * math.tau)))
+    parameters.sort()
+
+    def inside(parameter: float) -> bool:
+        c, s = math.cos(parameter), math.sin(parameter)
+        # Computing a plane root and evaluating it may each round. The second
+        # epsilon only covers that error; it is independent of caller tolerance.
+        return all(lower[axis] - epsilon <= center[axis] + cosine[axis] * c + sine[axis] * s
+                   <= upper[axis] + epsilon for axis in range(3))
+
+    return any(inside(parameter) for parameter in parameters) or any(
+        inside((first + second) / 2) for first, second in zip(parameters, parameters[1:]))
+
+
+def _fillet_obstacle_contact(bends: list[dict[str, Any]], boxes: list[dict[str, list[float]]]) -> dict[str, int] | None:
+    for bend_index, bend in enumerate(bends):
+        for obstacle_index, box in enumerate(boxes):
+            if _arc_box_contact(bend, box):
+                return {"bend_index": bend_index, "vertex_index": bend["vertex_index"], "obstacle_index": obstacle_index}
+    return None
+
+
 def _obstacle_detours(start: list[float], end: list[float], boxes: list[dict[str, list[float]]],
                       margin: float) -> list[tuple[str, list[list[float]]]]:
     """Twelve bounded axis paths around six faces of the entire box envelope."""
@@ -246,15 +306,19 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
     total polyline. Each route searches an endpoint-to-endpoint straight and
     direct plus six axis orders between explicit straight lead-ins; candidates
     with bends other than 90 degrees are rejected. Optional caller AABBs add
-    bounded envelope detours and exact input-segment box filtering, not curved
-    pipe or full model clearance validation.
+    bounded envelope detours and analytic segment/90-degree arc box filtering.
+    An explicit caller outer radius adds conservative pipe-envelope padding;
+    the planner does not discover model obstacles or verify actual pipe sizes.
     """
     if type(beam_width) is not int or not 1 <= beam_width <= MAX_COMBINATION_BEAM_WIDTH:
         raise ValueError(f"beam_width must be an integer from 1 through {MAX_COMBINATION_BEAM_WIDTH}")
     options = validate_batch_routes(raw, len(endpoint_groups) if isinstance(endpoint_groups, list) else 0)
     clearance = options.get("clearance_mm", 0)
-    expanded_obstacles = [{"min": [value - clearance for value in box["min"]],
-                           "max": [value + clearance for value in box["max"]]}
+    outer_radius = options.get("pipe_outer_radius_mm", 0)
+    padding = clearance + outer_radius
+    envelope_supplied = "pipe_outer_radius_mm" in options
+    expanded_obstacles = [{"min": [value - padding for value in box["min"]],
+                           "max": [value + padding for value in box["max"]]}
                           for box in options.get("obstacles_world_mm", [])]
     output: dict[str, Any] = {
         "requested": True,
@@ -279,18 +343,20 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
     }
     if expanded_obstacles:
         output["optimization"]["combination_search"]["candidate_pool_limit_per_route"] = MAX_OBSTACLE_CANDIDATES_PER_ROUTE
-        output["optimization"]["search"] += "; caller-supplied expanded WORLD AABBs filter every input segment and add twelve envelope detours per direction pair"
+        output["optimization"]["search"] += "; caller-supplied expanded WORLD AABBs filter every input segment and analytic 90-degree fillet arc and add twelve envelope detours per direction pair"
         output["supplied_obstacle_filter"] = {
             "enabled": True, "checked": False, "obstacle_count": len(expanded_obstacles), "clearance_mm": clearance,
+            "pipe_outer_radius_mm": outer_radius, "obstacle_padding_mm": padding,
+            "caller_pipe_envelope_checked": False,
             "obstacles_world_mm": options["obstacles_world_mm"],
             "expanded_obstacles_world_mm": expanded_obstacles,
-            "checked_geometry": "closed WORLD input polyline segments against clearance-expanded closed AABBs; touching is rejected",
+            "checked_geometry": "closed WORLD input polyline segments and analytic 90-degree fillet arcs against padding-expanded closed AABBs; touching is rejected",
             "all_retained_candidates_passed": True,
             "filleted_arcs_checked": False, "pipe_outside_diameter_checked": False, "model_obstacles_read": False,
-            "scope": "Only the supplied boxes are considered. The margin is caller-chosen geometric padding, not verified pipe clearance or engineering suitability.",
+            "scope": "Only supplied boxes are considered. Padding is clearance_mm plus explicit caller pipe_outer_radius_mm, defaulting to 0; the outer radius is never inferred from nominal bore or verified against catalogue data. Box expansion is a conservative envelope, not exact net clearance. Original polyline corners remain checked even where replaced by fillets.",
         }
-        output["scope"] = ("Read-only analytic ranking with caller-supplied WORLD AABB input-polyline filtering. "
-                           "No filleted-arc, pipe outside diameter, full model, catalogue, specification or connection compatibility validation is performed. "
+        output["scope"] = ("Read-only analytic ranking with caller-supplied WORLD AABB input-polyline and analytic 90-degree fillet filtering. "
+                           "An explicit caller outer radius conservatively pads boxes; actual pipe outside diameter, full model, catalogue, specification and connection compatibility are not validated. "
                            "Selected PCREF state remains reference evidence only; independently review before model execution.")
     identities: dict[tuple[str, str, int], str] = {}
     for route in options["routes"]:
@@ -312,7 +378,9 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
             base["obstacle_check"] = {
                 "status": "not_evaluated", "obstacles_world_mm": options["obstacles_world_mm"],
                 "expanded_obstacles_world_mm": expanded_obstacles, "clearance_mm": clearance,
-                "checked_geometry": "input_polyline_segments_only", "geometrically_fitting_candidate_count": 0,
+                "pipe_outer_radius_mm": outer_radius, "obstacle_padding_mm": padding,
+                "checked_geometry": "input_polyline_segments_and_analytic_90_degree_arcs", "geometrically_fitting_candidate_count": 0,
+                "fillet_checked_candidate_count": 0,
                 "blocked_geometrically_fitting_candidate_count": 0,
             }
         # Reuse the exact native evidence gate used by the single-route
@@ -427,6 +495,17 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
                                     details.append({"candidate_id": candidate_name + f"_s{start_sense}_e{end_sense}",
                                                     "code": "supplied_obstacle_polyline_contact", **contact})
                                 continue
+                            base["obstacle_check"]["fillet_checked_candidate_count"] += 1
+                            contact = _fillet_obstacle_contact(planned["bend_candidates"], expanded_obstacles)
+                            if contact is not None:
+                                base["obstacle_check"]["blocked_geometrically_fitting_candidate_count"] += 1
+                                base["rejected_diagnostics"]["supplied_obstacle_fillet_contact"] = (
+                                    base["rejected_diagnostics"].get("supplied_obstacle_fillet_contact", 0) + 1)
+                                details = base.setdefault("rejected_candidate_details", [])
+                                if len(details) < MAX_CANDIDATE_PREVIEWS:
+                                    details.append({"candidate_id": candidate_name + f"_s{start_sense}_e{end_sense}",
+                                                    "code": "supplied_obstacle_fillet_contact", **contact})
+                                continue
                         bends = sum(item.get("kind") == "circular_bend" for item in planned.get("elements", []))
                         score = (planned["centerline_length_mm"], bends, planned["polyline_length_mm"])
                         candidates.append({
@@ -438,9 +517,11 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
                         })
                         if expanded_obstacles:
                             candidates[-1]["obstacle_check"] = {
-                                "status": "input_polyline_clear", "obstacle_count": len(expanded_obstacles),
-                                "clearance_mm": clearance, "checked_geometry": "input_polyline_segments_only",
-                                "filleted_arcs_checked": False, "pipe_outside_diameter_checked": False,
+                                "status": "input_polyline_and_filleted_arcs_clear", "obstacle_count": len(expanded_obstacles),
+                                "clearance_mm": clearance, "pipe_outer_radius_mm": outer_radius,
+                                "obstacle_padding_mm": padding, "caller_pipe_envelope_checked": envelope_supplied,
+                                "checked_geometry": "input_polyline_segments_and_analytic_90_degree_arcs",
+                                "filleted_arcs_checked": True, "pipe_outside_diameter_checked": False,
                             }
                     else:
                         for diagnostic in planned.get("diagnostics", []):
@@ -463,7 +544,7 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
             base.update(status="computed")
         if expanded_obstacles:
             check = base["obstacle_check"]
-            check["status"] = ("input_polyline_clear" if candidates else "obstacle_blocked"
+            check["status"] = ("input_polyline_and_filleted_arcs_clear" if candidates else "obstacle_blocked"
                                if check["blocked_geometrically_fitting_candidate_count"] else "no_geometrically_fitting_candidate")
             if check["status"] == "obstacle_blocked":
                 base["status"] = "obstacle_blocked"
@@ -482,9 +563,11 @@ def optimize_batch_routes(raw: Any, endpoint_groups: list[dict[str, Any]], *,
     if expanded_obstacles:
         report = output["supplied_obstacle_filter"]
         report["candidate_count"] = sum(row["candidate_count"] for row in output["routes"])
-        for key in ("geometrically_fitting_candidate_count", "blocked_geometrically_fitting_candidate_count"):
+        for key in ("geometrically_fitting_candidate_count", "blocked_geometrically_fitting_candidate_count", "fillet_checked_candidate_count"):
             report[key] = sum(row["obstacle_check"][key] for row in output["routes"])
         report["checked"] = report["geometrically_fitting_candidate_count"] > 0
+        report["filleted_arcs_checked"] = report["fillet_checked_candidate_count"] > 0
+        report["caller_pipe_envelope_checked"] = report["checked"] and envelope_supplied
     output["batch_interactions"] = _batch_polyline_alerts(output["routes"])
     if any(route["status"] != "computed" for route in output["routes"]):
         output["status"] = "partially_computed" if any(route["status"] == "computed" for route in output["routes"]) else "no_route_computed"
@@ -600,7 +683,7 @@ def batch_route_schema() -> dict[str, Any]:
     """MCP-friendly schema fragment for a caller-provided batch request."""
     return {
         "type": "object",
-        "description": "Read-only batch analytic pipe-route optimisation. Supply explicit endpoint indices and shared geometric constraints; optional per-route constraints override those values. Optional head/tail direction senses restrict start-to-end travel tangents relative to native PDIR; omission searches both senses without inferring an equipment connection side. An endpoint-to-endpoint straight is checked without artificial lead points, so short straight connections need only satisfy minimum straight and endpoint tangent constraints. Other candidates use lead length, defaulting to bend radius plus minimum straight under a 90-degree tangent rule. Only candidates with 90-degree bends are retained; all feasible candidates from the bounded route search (at most 32 per route, or 80 with supplied obstacles) are combined using a beam of at most 64 states, first minimizing input-polyline contacts. Optional WORLD AABBs add bounded envelope detours and reject input segments touching clearance-expanded boxes. Filleted arcs, pipe outside diameter and unprovided model geometry are not checked. The top five single-route candidates are returned as previews; global selection can be outside those previews and includes its single_route_rank. This is not clash, net-clearance, or engineering validation.",
+        "description": "Read-only batch analytic pipe-route optimisation. Supply explicit endpoint indices and shared geometric constraints; optional per-route constraints override those values. Optional head/tail direction senses restrict start-to-end travel tangents relative to native PDIR; omission searches both senses without inferring an equipment connection side. An endpoint-to-endpoint straight is checked without artificial lead points, so short straight connections need only satisfy minimum straight and endpoint tangent constraints. Other candidates use lead length, defaulting to bend radius plus minimum straight under a 90-degree tangent rule. Only candidates with 90-degree bends are retained; all feasible candidates from the bounded route search (at most 32 per route, or 80 with supplied obstacles) are combined using a beam of at most 64 states, first minimizing input-polyline contacts. Optional WORLD AABBs add bounded envelope detours and reject input segments or analytic 90-degree fillet arcs touching padding-expanded boxes. Padding is clearance_mm plus explicit pipe_outer_radius_mm, default 0; no outside radius is inferred from nominal bore. Expansion conservatively checks a caller envelope, not exact net clearance. Actual pipe outside diameter and unprovided model geometry are not verified. The top five single-route candidates are returned as previews; global selection can be outside those previews and includes its single_route_rank. This is not full-model clash or engineering validation.",
         "properties": {
             "routes": {"type": "array", "minItems": 1, "maxItems": MAX_BATCH_ROUTES, "items": {
                 "type": "object", "additionalProperties": False,
@@ -631,11 +714,14 @@ def batch_route_schema() -> dict[str, Any]:
                           "items": {"type": "number", "minimum": -MAX_COORDINATE_MM, "maximum": MAX_COORDINATE_MM}}
                     for key in ("min", "max")}, "required": ["min", "max"], "additionalProperties": False}},
             "clearance_mm": {"type": "number", "minimum": 0, "maximum": 1_000_000,
-                "description": "Optional padding applied on all faces of every supplied box, default 0. Requires nonempty obstacles_world_mm; expanded boxes must stay within ±1e9 mm. This is not verified pipe outside-diameter clearance."},
+                "description": "Optional margin added to pipe_outer_radius_mm on all faces of every supplied box, default 0. Requires nonempty obstacles_world_mm; expanded boxes must stay within ±1e9 mm. Box expansion is conservative and does not verify actual pipe outside diameter or exact net clearance."},
+            "pipe_outer_radius_mm": {"type": "number", "minimum": 0, "maximum": 1_000_000,
+                "description": "Optional explicit caller pipe-envelope outer radius, default 0; add insulation or other envelope allowances here if required. Never inferred from nominal bore or verified against catalogue data. Requires nonempty obstacles_world_mm; clearance_mm plus this radius pads every box face, with expanded boxes within ±1e9 mm."},
         },
         "required": sorted(_BATCH_FIELDS),
-        "allOf": [{"if": {"required": ["clearance_mm"]}, "then": {
-            "required": ["obstacles_world_mm"], "properties": {"obstacles_world_mm": {"minItems": 1}}}}],
+        "allOf": [{"if": {"required": [key]}, "then": {
+            "required": ["obstacles_world_mm"], "properties": {"obstacles_world_mm": {"minItems": 1}}}}
+                  for key in ("clearance_mm", "pipe_outer_radius_mm")],
         "additionalProperties": False,
     }
 

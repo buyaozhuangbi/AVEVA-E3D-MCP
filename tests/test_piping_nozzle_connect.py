@@ -384,6 +384,128 @@ def test_plan_mismatch_keeps_current_readback_for_recovery_without_executing():
     assert "execute" not in model.calls
 
 
+@pytest.mark.parametrize("operation", ["execute", "verify"])
+@pytest.mark.parametrize("failure", ["cend", "transport", "native_fault"])
+def test_second_link_failure_keeps_partial_observations_without_claiming_an_executed_prefix(operation, failure):
+    request = deepcopy(REQUEST)
+    request["links"].append({"branch_refno": "=1/1", "branch_end": "tail", "nozzle_refno": "=1/20"})
+    model = Model(request)
+    connector = NativeNozzleConnector(model.bridge)
+
+    def fail_second(reply):
+        if not model.connected or reply["result"]["element"]["refno"] != "=1/20":
+            return
+        if failure == "transport":
+            raise BridgeError("second nozzle read timed out", transport_error=True)
+        if failure == "native_fault":
+            reply.update(diagnostics={"native_fault_latched": True})
+        else:
+            reply["result"]["references"]["CREF"]["end"].update(value="HEAD")
+
+    model.mutate_point = fail_second
+    with model.patches():
+        if operation == "execute":
+            preview = connector(request)["result"]
+            args = execution_args(preview, request)
+            result = connector(args)["result"]
+            calls = list(model.calls)
+            duplicate = connector(args)["result"]
+            assert duplicate["duplicate_request"] is True
+            assert duplicate["readback_diagnostics"] == result["readback_diagnostics"]
+            assert model.calls == calls
+        else:
+            model.connected = True
+            result = connector.verify({**request, "expected_session_id": "session"})["result"]
+
+    assert result["success"] is result["readback_verified"] is False
+    assert "readback" not in result
+    diagnostic = result["readback_diagnostics"]
+    assert diagnostic["complete"] is diagnostic["context_consistency_verified"] is False
+    assert diagnostic["execution_history_verified"] is False
+    assert diagnostic["requested_state"] == "connected"
+    assert diagnostic["requested_links"] == request["links"]
+    assert diagnostic["links_checked"][0]["nozzle_cref"]["refno"] == "=1/1"
+    assert len(diagnostic["links_checked"]) == 1
+    assert diagnostic["current_link"] == request["links"][1]
+    assert diagnostic["stage"] == ("nozzle_cend" if failure == "cend" else "nozzle_read")
+    assert diagnostic["branches"]["=1/1"]["endpoints"]["tail"]["connection_reference"]["refno"] == "=1/20"
+    assert diagnostic["branches"]["=1/1"]["head_tube"]["values"]["HSTU"] == "=2/2"
+    if failure == "cend":
+        raw_second = diagnostic["nozzle_reads"][1]
+        assert raw_second["selection"] == request["links"][1]
+        assert raw_second["reply"]["result"]["references"]["CREF"]["end"]["value"] == "HEAD"
+    else:
+        assert len(diagnostic["nozzle_reads"]) == 1
+        if failure == "transport":
+            assert result["bridge_diagnostics"] == {}
+        else:
+            assert result["bridge_diagnostics"]["diagnostics"]["native_fault_latched"] is True
+    assert "do not prove an executed batch prefix" in diagnostic["scope"]
+    assert model.calls[-1] == "point:=1/20"
+    assert model.calls.count("execute") == (1 if operation == "execute" else 0)
+    if operation == "execute":
+        assert result["residual_state_unknown"] is True and result["retry_safe"] is False
+        assert result["verification_request"]["arguments"]["links"] == request["links"]
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("failure", ["branch_snapshot", "head_tube", "final_context"])
+def test_incomplete_verification_retains_native_branch_evidence_and_context_coverage(failure):
+    model = Model(); model.connected = True
+    if failure == "branch_snapshot":
+        model.mutate_snapshot = lambda reply: reply["result"]["branches"][0]["data"]["endpoint_state"]["specification"].update(available=False)
+    with model.patches():
+        if failure == "head_tube":
+            with patch.object(model.bridge, "read_attributes", side_effect=BridgeError("HSTU unavailable", transport_error=True)):
+                result = NativeNozzleConnector(model.bridge).verify({**REQUEST, "expected_session_id": "session"})["result"]
+        elif failure == "final_context":
+            def changed_context(_):
+                observed = deepcopy(model.context)
+                if model.calls and model.calls[-1].startswith("point:"):
+                    observed["identity"]["mdb"] = "OTHER"
+                return observed
+            with patch(MODULE + "_context", side_effect=changed_context):
+                result = NativeNozzleConnector(model.bridge).verify({**REQUEST, "expected_session_id": "session"})["result"]
+        else:
+            result = NativeNozzleConnector(model.bridge).verify({**REQUEST, "expected_session_id": "session"})["result"]
+    assert result["status"] == "verification_failed" and result["readback_verified"] is False
+    assert "readback" not in result
+    diagnostic = result["readback_diagnostics"]
+    assert diagnostic["complete"] is diagnostic["context_consistency_verified"] is False
+    assert diagnostic["branch_snapshot_reply"]["result"]["branches"][0]["data"]["element"]["refno"] == "=1/1"
+    if failure == "head_tube":
+        assert diagnostic["stage"] == "head_tube" and diagnostic["current_branch"] == "=1/1"
+        assert diagnostic["branches"]["=1/1"]["endpoints"]["head"]["connection_reference"]["refno"] == "=1/10"
+        assert "head_tube" not in diagnostic["branches"]["=1/1"]
+    if failure == "final_context":
+        assert diagnostic["stage"] == "context_comparison"
+        assert diagnostic["context_before"]["mdb"] == "ALL" and diagnostic["context_after"]["mdb"] == "OTHER"
+        assert len(diagnostic["links_checked"]) == 1
+    assert "execute" not in model.calls
+
+
+@pytest.mark.parametrize("failure", ["database_identity", "access"])
+def test_failed_database_or_access_validation_keeps_raw_evidence_without_reading_geometry(failure):
+    model = Model(); model.connected = True
+    if failure == "database_identity":
+        model.mutate_databases = lambda rows: rows[0].update(available=False)
+    else:
+        model.mutate_access = lambda reply: reply["result"]["rows"][0]["fields"]["locked"].update(status="not_available")
+    with model.patches():
+        result = NativeNozzleConnector(model.bridge).verify({**REQUEST, "expected_session_id": "session"})["result"]
+    assert result["readback_verified"] is False
+    diagnostic = result["readback_diagnostics"]
+    assert diagnostic["complete"] is False and diagnostic["links_checked"] == []
+    if failure == "database_identity":
+        assert diagnostic["stage"] == "database_identities"
+        assert diagnostic["database_identity_reply"]["result"]["databases"][0]["available"] is False
+        assert model.calls == ["databases"]
+    else:
+        assert diagnostic["stage"] == "element_access"
+        assert diagnostic["access_reply"]["result"]["rows"][0]["fields"]["locked"]["status"] == "not_available"
+        assert model.calls == ["databases", "access"]
+
+
 def test_registration_enforces_execution_guards_and_read_only_verification_contract():
     server = McpServer("test", "0")
     register_piping_nozzle_connect(server, BridgeClient(Settings()))

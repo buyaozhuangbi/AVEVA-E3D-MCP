@@ -1,6 +1,7 @@
 from copy import deepcopy
 import itertools
 import json
+import math
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +15,7 @@ from aveva_e3d_mcp.piping_batch_route import (
     _choose_global_candidates,
     _polyline_pair_alerts,
     _segment_box_contact,
+    _arc_box_contact,
 )
 from aveva_e3d_mcp.protocol import _schema_matches
 
@@ -539,7 +541,7 @@ def test_obstacle_detour_replaces_intersecting_straight_and_all_retained_paths_c
     route = result["routes"][0]
     assert route["status"] == "computed"
     assert route["selected"]["candidate_id"].startswith("obstacle_envelope_")
-    assert route["selected"]["obstacle_check"]["status"] == "input_polyline_clear"
+    assert route["selected"]["obstacle_check"]["status"] == "input_polyline_and_filleted_arcs_clear"
     assert route["selected"]["centerline"]["geometric_fit"] is True
     assert route["selected"]["centerline"]["options"]["start_direction_sense"] == 1
     assert route["selected"]["centerline"]["options"]["end_direction_sense"] == 1
@@ -548,7 +550,7 @@ def test_obstacle_detour_replaces_intersecting_straight_and_all_retained_paths_c
     assert result["supplied_obstacle_filter"]["obstacles_world_mm"] == raw["obstacles_world_mm"]
     assert result["supplied_obstacle_filter"]["expanded_obstacles_world_mm"] == [{"min": [380, -70, -70], "max": [620, 70, 70]}]
     assert route["obstacle_check"]["clearance_mm"] == 20
-    assert route["obstacle_check"]["checked_geometry"] == "input_polyline_segments_only"
+    assert route["obstacle_check"]["checked_geometry"] == "input_polyline_segments_and_analytic_90_degree_arcs"
     assert result["supplied_obstacle_filter"]["candidate_count"] == route["candidate_count"]
     assert result["supplied_obstacle_filter"]["checked"] is True
     boxes = result["supplied_obstacle_filter"]["expanded_obstacles_world_mm"]
@@ -556,7 +558,8 @@ def test_obstacle_detour_replaces_intersecting_straight_and_all_retained_paths_c
         vertices = candidate["centerline"]["vertices_world_mm"]
         assert all(not _segment_box_contact(a, b, box) for a, b in zip(vertices, vertices[1:]) for box in boxes)
         assert all(abs(bend["turn_degrees"] - 90) <= 1e-6 for bend in candidate["centerline"]["bend_candidates"])
-        assert candidate["obstacle_check"]["filleted_arcs_checked"] is False
+        assert all(not _arc_box_contact(bend, box) for bend in candidate["centerline"]["bend_candidates"] for box in boxes)
+        assert candidate["obstacle_check"]["filleted_arcs_checked"] is True
         assert candidate["obstacle_check"]["pipe_outside_diameter_checked"] is False
     assert raw == original
     assert result == optimize_batch_routes(raw, straight_endpoints())
@@ -631,3 +634,142 @@ def test_obstacle_search_stays_bounded_even_with_maximum_boxes_and_both_directio
     assert result["routes"][0]["candidate_count"] <= MAX_OBSTACLE_CANDIDATES_PER_ROUTE
     assert result["optimization"]["combination_search"]["candidate_pool_limit_per_route"] == MAX_OBSTACLE_CANDIDATES_PER_ROUTE
     assert len(result["routes"][0]["candidate_previews"]) <= 5
+
+
+def arc(center=None, radial_x=None, radial_y=None, radius=100):
+    return {"center_world_mm": center or [0, 0, 0], "radius_mm": radius,
+            "radial_x_world": radial_x or [1, 0, 0], "radial_y_world": radial_y or [0, 1, 0],
+            "sweep_radians": math.pi / 2, "vertex_index": 1}
+
+
+def arc_point(bend, angle):
+    return [bend["center_world_mm"][axis] + bend["radius_mm"] * (
+        bend["radial_x_world"][axis] * math.cos(angle) + bend["radial_y_world"][axis] * math.sin(angle))
+            for axis in range(3)]
+
+
+def point_box(point, half_size):
+    return {"min": [value - half_size for value in point], "max": [value + half_size for value in point]}
+
+
+def test_analytic_arc_detects_thin_obstacle_far_from_its_endpoint_chord():
+    bend = arc()
+    box = point_box(arc_point(bend, math.pi / 7), 1e-7)
+    assert not _segment_box_contact(arc_point(bend, 0), arc_point(bend, math.pi / 2), box)
+    assert _arc_box_contact(bend, box)
+
+
+@pytest.mark.parametrize("box,expected", [
+    ({"min": [0, 0, -1], "max": [20, 20, 1]}, False),
+    ({"min": [-101, -101, -1], "max": [-1, -1, 1]}, False),
+    ({"min": [90, -1, 2], "max": [101, 20, 3]}, False),
+    ({"min": [99, -1, -1], "max": [101, 1, 1]}, True),
+    ({"min": [-1, 99, -1], "max": [1, 101, 1]}, True),
+    ({"min": [-101, -101, -1], "max": [101, 101, 1]}, True),
+])
+def test_analytic_arc_rejects_empty_parts_of_its_aabb_and_checks_both_endpoints(box, expected):
+    assert _arc_box_contact(arc(), box) is expected
+
+
+def test_rotated_arc_detects_single_interior_tangent_and_nearby_clear_box():
+    root = math.sqrt(0.5)
+    bend = arc(radial_x=[root, -root, 0], radial_y=[root, root, 0])
+    # Only the interior x-maximum touches this box. Neither arc endpoint is in it.
+    tangent = {"min": [100, -0.001, -1], "max": [101, 0.001, 1]}
+    assert _arc_box_contact(bend, tangent)
+    assert not _arc_box_contact(bend, {"min": [100.001, -0.001, -1], "max": [101, 0.001, 1]})
+
+
+@pytest.mark.parametrize("center,radius,half_size", [
+    ([0, 0, 0], 0.00001, 1e-10),
+    ([1000, -2000, 3000], 100, 1e-8),
+    ([999_000_000, -999_000_000, 500_000_000], 1_000_000, 1e-6),
+])
+def test_analytic_arc_handles_oblique_3d_basis_small_angles_and_world_scale(center, radius, half_size):
+    # Both radial axes contain three nonzero coordinates, with plane normal
+    # perpendicular to [1, 1, 1]. No coordinate is monotone over this sweep.
+    bend = arc(center, [1 / math.sqrt(2), -1 / math.sqrt(2), 0],
+               [1 / math.sqrt(6), 1 / math.sqrt(6), -2 / math.sqrt(6)], radius)
+    for fraction in (0, 1e-10, 0.07, 0.123456789, 0.49, 0.83, 1 - 1e-10, 1):
+        assert _arc_box_contact(bend, point_box(arc_point(bend, fraction * math.pi / 2), half_size))
+
+
+def test_analytic_arc_boundary_is_conservative_at_world_coordinate_limit():
+    bend = arc([999_999_000, 0, 0])
+    tangent = point_box(arc_point(bend, math.pi / 7), 1e-7)
+    assert _arc_box_contact(bend, tangent)
+    # Constant Z=0; coordinate-scale rounding allowance closes a tiny gap but
+    # leaves a meaningful gap untouched.
+    assert _arc_box_contact(bend, {"min": [999_999_050, 0, 1e-6], "max": [999_999_101, 100, 1]})
+    assert not _arc_box_contact(bend, {"min": [999_999_050, 0, 0.001], "max": [999_999_101, 100, 1]})
+
+
+def test_batch_rejects_arc_contact_when_original_waypoint_segments_are_clear():
+    raw = deepcopy(BASE)
+    raw["routes"][0].update(head_direction_sense=1, tail_direction_sense=1)
+    groups = [endpoint([0, 0, 0], [1, 0, 0], "=1/10"), endpoint([1000, 1000, 0], [0, 1, 0], "=1/11")]
+    previous = optimize_batch_routes(raw, groups)["routes"][0]["selected"]
+    bend = previous["centerline"]["bend_candidates"][0]
+    box = point_box(arc_point(bend, bend["sweep_radians"] / 2), 0.001)
+    vertices = previous["centerline"]["vertices_world_mm"]
+    assert all(not _segment_box_contact(a, b, box) for a, b in zip(vertices, vertices[1:]))
+    raw["obstacles_world_mm"] = [box]
+    result = optimize_batch_routes(raw, groups)
+    route = result["routes"][0]
+    assert route["status"] == "computed"
+    assert route["rejected_diagnostics"]["supplied_obstacle_fillet_contact"] > 0
+    assert route["obstacle_check"]["fillet_checked_candidate_count"] > 0
+    assert result["supplied_obstacle_filter"]["filleted_arcs_checked"] is True
+    for candidate in [route["selected"], *route["candidate_previews"]]:
+        assert all(not _arc_box_contact(bend, box) for bend in candidate["centerline"]["bend_candidates"])
+
+
+@pytest.mark.parametrize("value", [-1, True, None, "50", float("nan"), float("inf"), 10 ** 400, 1_000_001])
+def test_outer_radius_rejects_invalid_values_before_any_geometry_calculation(value):
+    raw = obstacle_request()
+    raw["pipe_outer_radius_mm"] = value
+    with patch("aveva_e3d_mcp.piping_batch_route.plan_centerline") as calculate:
+        with pytest.raises(ValueError):
+            optimize_batch_routes(raw, straight_endpoints())
+    calculate.assert_not_called()
+
+
+@pytest.mark.parametrize("obstacles", [None, []])
+def test_outer_radius_requires_nonempty_obstacles_in_schema_and_validator(obstacles):
+    raw = {**BASE, "pipe_outer_radius_mm": 0}
+    if obstacles is not None:
+        raw["obstacles_world_mm"] = obstacles
+    assert not _schema_matches(raw, batch_route_schema())
+    with pytest.raises(ValueError, match="requires nonempty"):
+        validate_batch_routes(raw, 2)
+
+
+def test_outer_radius_and_clearance_sum_to_conservative_pipe_envelope_without_inferring_bore():
+    raw = obstacle_request()
+    raw["obstacles_world_mm"] = [{"min": [400, 60, -50], "max": [600, 100, 50]}]
+    raw["clearance_mm"] = 10
+    assert optimize_batch_routes(raw, straight_endpoints())["routes"][0]["selected"]["score"]["bend_count"] == 0
+    raw["pipe_outer_radius_mm"] = 50
+    assert _schema_matches(raw, batch_route_schema())
+    result = optimize_batch_routes(raw, straight_endpoints())
+    report = result["supplied_obstacle_filter"]
+    assert report["pipe_outer_radius_mm"] == 50
+    assert report["clearance_mm"] == 10
+    assert report["obstacle_padding_mm"] == 60
+    assert report["expanded_obstacles_world_mm"] == [{"min": [340, 0, -110], "max": [660, 160, 110]}]
+    assert report["caller_pipe_envelope_checked"] is True
+    assert report["pipe_outside_diameter_checked"] is False
+    assert result["routes"][0]["selected"]["score"]["bend_count"] > 0
+    assert result["routes"][0]["selected"]["obstacle_check"]["caller_pipe_envelope_checked"] is True
+    raw["pipe_outer_radius_mm"] = 0
+    report = optimize_batch_routes(raw, straight_endpoints())["supplied_obstacle_filter"]
+    assert report["pipe_outer_radius_mm"] == 0
+    assert report["obstacle_padding_mm"] == 10
+
+
+def test_outer_radius_expansion_is_bounded_even_when_clearance_alone_fits():
+    raw = obstacle_request()
+    raw.update(obstacles_world_mm=[{"min": [1e9 - 5, 0, 0], "max": [1e9 - 2, 1, 1]}],
+               clearance_mm=1, pipe_outer_radius_mm=2)
+    with pytest.raises(ValueError, match="WORLD coordinate bound"):
+        validate_batch_routes(raw, 2)

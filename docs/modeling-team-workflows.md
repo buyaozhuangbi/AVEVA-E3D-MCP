@@ -7,13 +7,39 @@ Agent 可并行做只读勘察、目录/规格核对、中心线计算、设备�
 ## 适用操作
 
 - `piping_route`：`arguments` 是 `e3d_piping_route_create` 的基础预览参数，例如 ZONE、PIPE 名称、BRAN/ELBO 模板、端点和中心线。
+- `piping_nozzle_connect`：`arguments` 是 `e3d_piping_nozzle_connect` 的 `links`、位置和方向容差。已有 BRAN/NOZZ 使用显式数字 REF；链接条目可用 `branch_task_id` / `nozzle_task_id` 替代对应 REF，绑定前序任务唯一且类型吻合的已核实输出。
 - `equipment_create`：`arguments` 是 `e3d_create_element` 的属性、尺寸、名称和坐标系参数。
 - `equipment_copy`：`arguments` 是 `e3d_copy_element` 的来源、名称和坐标系参数。
 - `element_transform`：`arguments` 使用 `e3d_set_transform` 的 `refno`、位置/方向和 `wrt` 参数；不要传 `dry_run` 或 `expected_revision`。计划预览生成的 revision 会在执行前重新预览，并由协调器传入原生受保护的变换写入。
 
-每个 task 都带唯一 `task_id`、`agent_id` 和整数 `sequence`。整包模式要求 `sequence` 全局唯一；分别提交模式只要求同一 Agent 内唯一。封存时按原始 `(sequence, agent_id.casefold(), task_id.casefold())` 稳定分配全局序号，因此不同 Agent 同时使用 `10` 不会冲突，提交先后也不影响结果。依赖由 `depends_on`、`parent_task_id`、`source_task_id` 或 `target_task_id` 声明；实际执行先满足依赖，再按全局序号排序。`target_task_id` 只用于 `element_transform`，表示把已核实的前序输出 REF 作为变换目标。不同 Agent 提案为同一直接父级声明同名子项时，计划会阻止 workflow。
+每个 task 都带唯一 `task_id`、`agent_id` 和整数 `sequence`。整包模式要求 `sequence` 全局唯一；分别提交模式只要求同一 Agent 内唯一。封存时按原始 `(sequence, agent_id.casefold(), task_id.casefold())` 稳定分配全局序号，因此不同 Agent 同时使用 `10` 不会冲突，提交先后也不影响结果。依赖由 `depends_on`、`parent_task_id`、`source_task_id`、`target_task_id` 或连接条目中的 task ID 声明；实际执行先满足依赖，再按全局序号排序。`target_task_id` 只用于 `element_transform`，表示把已核实的前序输出 REF 作为变换目标。不同 Agent 提案为同一直接父级声明同名子项时，计划会阻止 workflow。
 
-协调器会串行规划并执行变换 task。已有目标用 `arguments.refno`；同一 workflow 中由前序创建/复制/路线任务产生的目标，用 `target_task_id`。后者的原生预览会等到前序回读出 REF 后再执行。每个变换在写入前单独重新预览，并把刚返回的原生 revision 交给 `e3d_set_transform`；执行回执须通过 setter、Command.Update、坐标框架身份、目标读回和 CE 检查。也不接受通用 PML、自动连接、SAVEWORK 或自动 clash 检查。
+协调器会串行规划并执行变换 task。已有目标用 `arguments.refno`；同一 workflow 中由前序创建/复制/路线任务产生的目标，用 `target_task_id`。后者的原生预览会等到前序回读出 REF 后再执行。每个变换在写入前单独重新预览，并把刚返回的原生 revision 交给 `e3d_set_transform`；执行回执须通过 setter、Command.Update、坐标框架身份、目标读回和 CE 检查。不接受通用 PML、SAVEWORK 或自动 clash 检查。喷嘴连接只通过下述显式受保护任务执行，不推断未声明的连接。
+
+## 将路线创建与喷嘴连接串起来
+
+先准备一个经过预览的 `piping_route` task（例如 `route-a`），其两个端点均为目标 NOZZ P1，头行进方向为 `1`、尾行进方向为 `-1`。再加入连接 task：
+
+```json
+{
+  "task_id": "connect-a",
+  "agent_id": "route-links",
+  "sequence": 20,
+  "operation": "piping_nozzle_connect",
+  "arguments": {
+    "links": [
+      {"branch_task_id": "route-a", "branch_end": "head", "nozzle_refno": "=1/200"},
+      {"branch_task_id": "route-a", "branch_end": "tail", "nozzle_refno": "=1/300"}
+    ],
+    "position_tolerance_mm": 0.01,
+    "direction_tolerance_degrees": 0.1
+  }
+}
+```
+
+REF 和任务 ID 必须换成当前提案的真实值。`branch_task_id` 会自动形成依赖，协调器仅从前序已核实的 `created` 中选择唯一 `type=BRAN` 的数字引用；缺失、重复或只有 PIPE 输出时停止，不猜测。`nozzle_task_id` 同样要求唯一 NOZZ 输出。任务依赖只能绑定元素身份，不会自动移动设备、修正路线或补齐喷嘴几何。
+
+计划阶段无法解析前序 REF 的连接返回 `deferred_dependency_preview`。执行时先验证路线创建，再用真实 BRAN/NOZZ 刷新连接预览，绑定该次 session/revision/UUID 后单次提交，独立检查双方连接引用与几何。恢复时使用连接专用 `verification_request` 和原 PML 执行状态请求；不会用要求 HREF/TREF 为空的 open-route 核验检查已连接路线。连接核实不表示整条路线几何或工程适用性已核实；Head 自动选择管材的变化需审阅。每批最多 16 个 task，因此 8 条路线各配一个连接任务正好达到上限。
 
 ## 各 Agent 分别提交，再统一封存
 
@@ -178,12 +204,12 @@ Agent 可并行做只读勘察、目录/规格核对、中心线计算、设备�
 执行器在一条工具调用中获取本协调器实例的独占锁，然后按依赖顺序逐项执行：
 
 1. 重查 session、build、project、MDB 和当前 CE。
-2. 解析已完成父项/复制源的 native 数字 REF。
-3. 对当前作业重新获取精确 create/copy/route/transform 原生预览；前一项修改同级成员或目标后不会复用过期 revision。变换的预览 revision 会用于同一项 guarded write。
-4. 单次提交原生操作，核对 native 成功标志、创建 REF、父成员、层级/复制身份、读回和 CE，然后再处理下一项。
+2. 解析已完成父项、复制源、变换目标及连接目标的 native 数字 REF。
+3. 对当前作业重新获取精确 create/copy/route/transform/connect 原生预览；前一项修改同级成员或目标后不会复用过期 revision。该次预览 revision 用于同一项受保护写入。
+4. 单次提交原生操作，核对对应的成功标志、身份、独立读回和 CE，然后再处理下一项。连接任务核对双方引用，不创建输出元素。
 5. 所有任务核实后，再读一次最终上下文，比对 session、build、project、MDB 和最后已核实的 CE，匹配时才将整个 workflow 标记为 `completed`。
 
-成功总状态为 `completed`，每个 `task_receipts` 项会保留所属 Agent 标签、task 顺序、revision、原生 preview 和完整执行回执。创建类任务用 `created_verified`，变换任务用 `transform_verified`；变换只回报目标 REF，不创建新元素。失败和不确定结果会保留已完成前缀，并将其后项目标记为 `not_started`；不会自动回滚或以新 UUID 重放。相同 workflow 仍在执行时，再次提交完全相同的请求会返回进度快照，包括已完成步骤、当前步骤和 MCP 写入工具是否已经派发，不会启动第二个写入者；完成后则返回最终回执。`execution_attempted` 只表示 MCP 写入处理器已被调用，不代表 E3D 已写入；`any_write_tool_call_dispatched` 是整个 workflow 的累计值，`current_task_write_tool_call_dispatched` 仅表示当前任务、两任务间为 `null`。`native_write_state` 会区分尚未派发、等待回执、已收到回执、已核实、等待最终上下文核验及结果不确定。
+成功总状态为 `completed`，每个 `task_receipts` 项会保留所属 Agent 标签、task 顺序、revision、原生 preview 和完整执行回执。创建类任务用 `created_verified`，变换任务用 `transform_verified`，连接任务用 `connected_verified`；连接任务的 `output_refno=null`，专用恢复请求保留在 task receipt 中。`completed_count` 统计三类已完成任务。失败和不确定结果会保留已完成前缀，并将其后项目标记为 `not_started`；不会自动回滚或以新 UUID 重放。相同 workflow 仍在执行时，再次提交完全相同的请求会返回进度快照，包括已完成步骤、当前步骤和 MCP 写入工具是否已经派发，不会启动第二个写入者；完成后则返回最终回执。`execution_attempted` 只表示 MCP 写入处理器已被调用，不代表 E3D 已写入；`any_write_tool_call_dispatched` 是整个 workflow 的累计值，`current_task_write_tool_call_dispatched` 仅表示当前任务、两任务间为 `null`。`native_write_state` 会区分尚未派发、等待回执、已收到回执、已核实、等待最终上下文核验及结果不确定。
 
 任务回执中的 `retry_safe` 只针对该 task 的写入处理器是否已经派发，不授权复用相同 workflow ID；同一 ID 永远返回原进度或终态。若 workflow 在任何写入派发前以 `preflight_rejected` 结束，且 `any_write_tool_call_dispatched=false`，可修正数据、重新规划，并以新 workflow ID 执行。已派发的任务不要盲目以新 ID 重放。
 
@@ -209,4 +235,4 @@ Agent 可并行做只读勘察、目录/规格核对、中心线计算、设备�
 
 这一流程把多 Agent 输出**同步为一个受控的串行写入序列**，不是同时在 E3D 中并发写。共享 E3D21 的 UI dispatcher、CE、父成员 revision 和命令状态要求由一个协调器推进实际写入。不同 MCP 进程仍能直接访问同一个 Addin；本工具的 Python 锁是进程内互斥，不是跨进程分布式 lease。其他客户端可能与 workflow 竞争，E3D 原生 busy guard 也可能拒绝请求。跨进程共享租约需要 Addin 层的 lease/持有者协议，本次接口不宣称实现了它。
 
-Agent ID 是自报标签，不是身份认证或权限边界。`workflow_revision` 绑定输入与计划上下文；每个 task 的原生 revision 才保护单项 create/copy/route 当前状态，二者都不是数据库锁。执行期间回执会检查观察到的上下文变动，但多次 native callback 不是原子事务。已完成前缀保留，剩余任务停止；无自动删除、补偿、保存、原子回滚、图形净距或工程适用性判定。
+Agent ID 是自报标签，不是身份认证或权限边界。`workflow_revision` 绑定输入与计划上下文；每个 task 的原生 revision 才保护单项 create/copy/route/transform/connect 当前状态，二者都不是数据库锁。执行期间回执会检查观察到的上下文变动，但多次 native callback 不是原子事务。已完成前缀保留，剩余任务停止；无自动删除、补偿、保存、原子回滚、图形净距或工程适用性判定。
