@@ -90,6 +90,16 @@ class Model:
         cref = reference(None, link["branch_refno"], "BRAN") if self.connected else reference(None)
         cref["end"] = {"attribute": "CEND", "available": True, "error": None, "value": link["branch_end"].upper()} if self.connected else {
             "available": False, "reason": "not_applicable", "error": None}
+        if self.connected:
+            point["connection_reference"] = {
+                "attribute": "PCREF", "available": True, "error": None, "reason": None,
+                "raw_integers": [1, 30, 761839, 2], "reference_pair": [1, 30],
+                "encoded_type": 761839, "encoded_point_number": 2, "point_number": 2,
+                "encoding_status": "native_reference_pair", "resolution_complete": True,
+                # A connected P1 can refer to a gasket or implicit component,
+                # rather than directly to the BRAN's logical HREF/TREF target.
+                "reference": {"status": "resolved", "refno": "=1/30", "type": "GASK", "name": "/GASK"},
+            }
         native.update(frame={"requested": "WORLD", "refno": "=1/0", "type": "WORL"}, references={"CREF": cref}, errors={})
         identity = self.context["identity"]
         for side in ("before", "after"):
@@ -235,6 +245,7 @@ def test_execute_rechecks_state_submits_once_and_reads_reciprocal_refs_cend_and_
     assert result["success"] is result["readback_verified"] is True
     assert result["route_geometry_verified"] is result["engineering_compatibility"] is False
     assert result["side_effect_review"]["review_required"] is True
+    assert result["readback"]["links"][0]["nozzle_pcref"]["reference"]["type"] == "GASK"
     assert model.calls == calls and model.calls.count("execute") == 1
     assert duplicate["duplicate_request"] is True
     assert model.calls[model.calls.index("execute") + 1:] == ["databases", "access", "snapshot", "head_tube", "point:=1/10"]
@@ -325,7 +336,7 @@ def test_compound_legacy_context_does_not_issue_health_after_project_native_faul
     health.assert_called_once(); project.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", ["transport", "marker", "cend", "nonselected", "member"])
+@pytest.mark.parametrize("failure", ["transport", "marker", "cend", "pcref_unset", "pcref_unresolved", "pcref_contradictory", "pcref_read_error", "nonselected", "member"])
 def test_failed_or_uncertain_submission_never_replays_or_rolls_back(failure):
     model = Model(); connector = NativeNozzleConnector(model.bridge)
     with model.patches():
@@ -334,6 +345,25 @@ def test_failed_or_uncertain_submission_never_replays_or_rolls_back(failure):
         if failure == "marker": model.missing_marker = True
         if failure == "cend":
             model.mutate_point = lambda reply: reply["result"]["references"]["CREF"]["end"].update(value="TAIL") if model.connected else None
+        if failure == "pcref_unset":
+            model.mutate_point = lambda reply: reply["result"]["points"][0]["connection_reference"].update(
+                raw_integers=[0, 0, 0, 0], reference_pair=[0, 0], encoded_type=0,
+                encoded_point_number=0, point_number=None, encoding_status="unset",
+                resolution_complete=True, reference={"status": "unset", "refno": None}) if model.connected else None
+        if failure == "pcref_unresolved":
+            model.mutate_point = lambda reply: reply["result"]["points"][0]["connection_reference"].update(
+                resolution_complete=False, reference={"status": "unresolved", "refno": None}) if model.connected else None
+        if failure == "pcref_contradictory":
+            model.mutate_point = lambda reply: reply["result"]["points"][0]["connection_reference"].update(
+                encoded_point_number=3) if model.connected else None
+        if failure == "pcref_read_error":
+            def pcref_read_error(reply):
+                if model.connected:
+                    point = reply["result"]["points"][0]
+                    point["complete"] = False
+                    point["errors"]["connection_reference"] = "PCREF read failed"
+                    point["connection_reference"].update(available=False, error="PCREF read failed", reason="read_failed")
+            model.mutate_point = pcref_read_error
         if failure == "nonselected":
             model.mutate_snapshot = lambda reply: reply["result"]["branches"][0]["data"]["endpoint_state"]["endpoints"]["tail"]["position"].update(x=999) if model.connected else None
         if failure == "member":
@@ -345,6 +375,10 @@ def test_failed_or_uncertain_submission_never_replays_or_rolls_back(failure):
     if failure == "transport": assert result["outcome_uncertain"] is True and model.calls[-1] == "execute"
     if failure in {"nonselected", "member"}:
         assert result["readback"]["links"][0]["nozzle_cref"]["status"] == "resolved"
+    if failure.startswith("pcref_"):
+        diagnostic = result["readback_diagnostics"]
+        assert diagnostic["nozzle_reads"][0]["reply"]["result"]["points"][0]["connection_reference"]
+        assert diagnostic["stage"] == ("nozzle_geometry" if failure == "pcref_read_error" else "nozzle_pcref")
 
 
 @pytest.mark.parametrize("field,value", [("number", 2), ("extract_number", 1)])
@@ -399,6 +433,29 @@ def test_contradictory_cend_reason_cannot_pass_independent_verification():
     with model.patches():
         result = NativeNozzleConnector(model.bridge).verify({**REQUEST, "expected_session_id": "session"})["result"]
     assert result["success"] is False and result["readback_verified"] is False
+
+
+@pytest.mark.parametrize("state", ["unset", "unresolved", "contradictory"])
+def test_independent_verification_rejects_unverified_nozzle_pcref(state):
+    model = Model(); model.connected = True
+
+    def mutate(reply):
+        pcref = reply["result"]["points"][0]["connection_reference"]
+        if state == "unset":
+            pcref.update(raw_integers=[0, 0, 0, 0], reference_pair=[0, 0], encoded_type=0,
+                         encoded_point_number=0, point_number=None, encoding_status="unset",
+                         resolution_complete=True, reference={"status": "unset", "refno": None})
+        elif state == "unresolved":
+            pcref.update(resolution_complete=False, reference={"status": "unresolved", "refno": None})
+        else:
+            pcref.update(encoded_point_number=3)
+    model.mutate_point = mutate
+    with model.patches():
+        result = NativeNozzleConnector(model.bridge).verify({**REQUEST, "expected_session_id": "session"})["result"]
+    assert result["status"] == "verification_failed" and result["readback_verified"] is False
+    assert result["readback_diagnostics"]["stage"] == "nozzle_pcref"
+    assert result["readback_diagnostics"]["nozzle_reads"][0]["reply"]["result"]["points"][0]["connection_reference"]
+    assert model.calls.count("execute") == 0
 
 
 def test_plan_mismatch_keeps_current_readback_for_recovery_without_executing():

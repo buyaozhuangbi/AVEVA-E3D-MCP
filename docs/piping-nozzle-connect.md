@@ -31,7 +31,7 @@ REF 必须是规范数字引用，不接受名称、通配符或 PML。位置容
 
 执行还需要 `E3D_MCP_ALLOW_COMMANDS=true`。重新读取并核对修订号后，生成宏在第一条 CONNECT 前重新检查整个批次，在各条连接前再次检查项目/MDB、数据库名称/类型、可写属性及占用引用。喷嘴 `PCREF[1]` 必须仍为四值数组且前两个 DBREF 整数为零。使用原生 `CONNECT PHEAD/PTAIL TO P1 OF 数字REF`，不直接改写连接引用。CONNECT 本身会更新头尾属性及双方引用，Head 还可能自动选择首段管材；不自动补法兰、垫片、保存或调整视图。
 
-宏执行完成后，工具重新读取双方，核对 BRAN 的 HREF/TREF、喷嘴 CREF/CEND、WORLD 几何、口径及连接代码。还比较未选端点、PSPEC、成员身份和顺序，并报告 HSTU 前后变化；HSTU 改变时 `side_effect_review.review_required=true`。只有独立读回通过才返回连接已核实；宏完成消息本身不能替代读回。完整观察后比较失败仍保留 `readback`，便于恢复分析。`route_geometry_verified=false`，因为不验证所有组件姿态、隐式管材目录和长度。原生数据库故障立即停止后续观察。
+宏执行完成后，工具重新读取双方，核对 BRAN 的 HREF/TREF、喷嘴 CREF/CEND、NOZZ P1 PCREF 已赋值且可解析、WORLD 几何、口径及连接代码。PCREF 是独立的点级引用，回执会保留其原生四整数及解码结果；不会假设它必须直接指向 BRAN，因为有效连接可能经过 GASK 或隐式 TUBI。PCREF 解析成功不表示其目标符合目录或工程要求。工具还比较未选端点、PSPEC、成员身份和顺序，并报告 HSTU 前后变化；HSTU 改变时 `side_effect_review.review_required=true`。只有独立读回通过才返回连接已核实；宏完成消息本身不能替代读回。完整观察后比较失败仍保留 `readback`，便于恢复分析。`route_geometry_verified=false`，因为不验证所有组件姿态、隐式管材目录和长度。原生数据库故障立即停止后续观察。
 
 观察中途失败时，`readback_diagnostics` 保留已经返回的原始回执、已读 BRAN、已检查链接、当前阶段和上下文边界。它的 `complete`、`context_consistency_verified`、`execution_history_verified` 为 false；已检查链接不证明提交顺序或整批连接状态。根据该证据和原 UUID 查询执行日志，再做独立只读核验，不自动重放。
 

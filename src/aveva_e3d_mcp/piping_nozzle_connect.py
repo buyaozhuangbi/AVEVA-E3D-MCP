@@ -276,6 +276,8 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
         _require(isinstance(reference, dict) and reference.get("attribute", "CREF") == "CREF", "Contradictory NOZZ CREF attribute")
         cref = _branch_reference({**reference, "attribute": "CREF"}, "CREF")
         _require(cref is not None, "NOZZ CREF evidence unavailable")
+        pcref = point.get("connection_reference")
+        pcref_state = _connection_reference_state(pcref)
         target = state["endpoints"][end]
         evidence["stage"] = "endpoint_geometry"
         _require(target.get("complete") is True and target.get("bore_positive") is True
@@ -294,6 +296,11 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
             _require(cend.get("attribute") == "CEND" and cend.get("available") is True and cend.get("error") is None
                      and cend.get("reason") is None
                      and cend.get("value") == end.upper(), "NOZZ CEND does not identify the selected BRAN end")
+            # PCREF is an independent point-level link and may resolve to an
+            # intervening gasket or implicit tube, so validate assignment and
+            # native resolution without assuming it directly targets BRAN.
+            evidence["stage"] = "nozzle_pcref"
+            _require(pcref_state == "resolved", "NOZZ P1 PCREF is not assigned and fully resolved after connection")
             evidence["stage"] = "connection_code"
             _require(target["connection_type"] == code["value"], "BRAN connection code readback differs from NOZZ")
         else:
@@ -302,7 +309,7 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
                      and _connection_reference_state(point.get("connection_reference")) == "unset",
                      "Both selected branch reference and NOZZ CREF/PCREF must be explicitly unset")
         links.append({**link, "position_world_mm": position, "direction_world": direction, "bore_mm": bore,
-                      "connection_type": code["value"], "nozzle_cref": cref,
+                      "connection_type": code["value"], "nozzle_cref": cref, "nozzle_pcref": deepcopy(pcref),
                       "database_name": database_name,
                       "database_identity": deepcopy(access[branch]["database"]),
                       "branch_connection_type": target["connection_type"],
@@ -510,7 +517,7 @@ class NativeNozzleConnector:
         request, _ = _parameters(args, verification=True)
         result: dict[str, Any] = {"operation": "piping_nozzle_connection_verify", "read_only": True, "success": False,
             "available": False, "status": "unavailable", "readback_verified": False, "errors": [],
-            "scope": "Current reciprocal references, CEND, geometry, bores, connection codes and optional original plan comparison only; no execution authorship, historical state or engineering suitability proof."}
+            "scope": "Current reciprocal references, CEND, resolved NOZZ P1 PCREF without target correspondence inference, geometry, bores, connection codes and optional original plan comparison only; no execution authorship, historical state or engineering suitability proof."}
         envelope = {"ok": True, "version": self.bridge._selected_version(None), "result": result}
         if self.bridge.settings.mode != "bridge" or envelope["version"] != "E3D21":
             return envelope
@@ -555,7 +562,7 @@ def register_piping_nozzle_connect(server: Any, bridge: BridgeClient) -> None:
         "Dry-run defaults true and returns generated PML plus an exact revision. Execution requires command permission, "
         "reviewed revision/session and a caller-owned UUID; it rechecks all links before the first CONNECT and each link "
         "again before its command, submits once through the native PML journal and independently reads reciprocal "
-        "HREF/TREF, CREF/CEND, geometry, bores and connection codes. CONNECT head may select HSTU/first implicit tube. "
+        "HREF/TREF, CREF/CEND, assigned and resolved NOZZ P1 PCREF (without assuming its peer is the BRAN), geometry, bores and connection codes. CONNECT head may select HSTU/first implicit tube. "
         "Batch is sequential and can leave a completed prefix on failure. No SAVEWORK, rollback or replay. "
         "On uncertainty query e3d_pml_script_status and independently run e3d_piping_nozzle_connection_verify. "
         "This does not certify full route geometry, tube catalogue/lengths or engineering compatibility. Requires updated E3D21 Addin.",
@@ -567,7 +574,7 @@ def register_piping_nozzle_connect(server: Any, bridge: BridgeClient) -> None:
     verify_properties["expected_plan_revision"] = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
     server.add_tool(VERIFY_TOOL,
         "Read-only current comparison of explicit BRAN-to-NOZZ P1 links using SDK observations only. Checks reciprocal "
-        "HREF/TREF and CREF/CEND, matching WORLD position/direction, bore, connection code and resolved PSPEC in the "
+        "HREF/TREF and CREF/CEND, assigned and resolved NOZZ P1 PCREF (without assuming its peer is the BRAN), matching WORLD position/direction, bore, connection code and resolved PSPEC in the "
         "same actual Design database/extract. Requires expected_session_id before target reads; optional original "
         "expected_plan_revision binds current geometry, matched BRAN/NOZZ connection code and full database identity to that plan. Works without command permission and "
         "never resubmits CONNECT. A match does not prove execution authorship, historical state, full route geometry "
