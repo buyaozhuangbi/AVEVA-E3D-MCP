@@ -246,6 +246,7 @@ def test_execute_rechecks_state_submits_once_and_reads_reciprocal_refs_cend_and_
     assert result["route_geometry_verified"] is result["engineering_compatibility"] is False
     assert result["side_effect_review"]["review_required"] is True
     assert result["readback"]["links"][0]["nozzle_pcref"]["reference"]["type"] == "GASK"
+    assert result["readback"]["links"][0]["nozzle_pcref_state"] == "resolved"
     assert model.calls == calls and model.calls.count("execute") == 1
     assert duplicate["duplicate_request"] is True
     assert model.calls[model.calls.index("execute") + 1:] == ["databases", "access", "snapshot", "head_tube", "point:=1/10"]

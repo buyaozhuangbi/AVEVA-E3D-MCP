@@ -309,7 +309,8 @@ def _observe(bridge: _FaultStoppingBridge, request: dict[str, Any], *, connected
                      and _connection_reference_state(point.get("connection_reference")) == "unset",
                      "Both selected branch reference and NOZZ CREF/PCREF must be explicitly unset")
         links.append({**link, "position_world_mm": position, "direction_world": direction, "bore_mm": bore,
-                      "connection_type": code["value"], "nozzle_cref": cref, "nozzle_pcref": deepcopy(pcref),
+                      "connection_type": code["value"], "nozzle_cref": cref,
+                      "nozzle_pcref": deepcopy(pcref), "nozzle_pcref_state": pcref_state,
                       "database_name": database_name,
                       "database_identity": deepcopy(access[branch]["database"]),
                       "branch_connection_type": target["connection_type"],
